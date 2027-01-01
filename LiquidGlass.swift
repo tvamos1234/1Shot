@@ -67,6 +67,12 @@ extension View {
     @ViewBuilder func unclippedGlass() -> some View {
         if #available(macOS 26.0, *) { scrollClipDisabled() } else { self }
     }
+
+    /// Cuts off what sticks out at the sides, but leaves room above and below for glass shadows.
+    /// Without this, the folder buttons of a narrow list would run over the preview.
+    func clippedSideways() -> some View {
+        padding(.vertical, LiquidGlass.gap).clipped().padding(.vertical, -LiquidGlass.gap)
+    }
 }
 
 /// Groups neighbouring glass so it is drawn together. Passes content through on older systems.

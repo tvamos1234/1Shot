@@ -56,7 +56,9 @@ final class Store: ObservableObject {
     @Published var previewOpen = false {
         didSet { if previewOpen != oldValue { onPreviewToggle?(previewOpen) } }
     }
-    @Published var previewWidth = PreviewLayout.idealWidth   // set by the app to what fits on the screen
+    let panes = PaneSizes()              // not @Published: resizing must not redraw everything
+    /// Longest side of the preview in pixels. Only updated after a resize, so dragging doesn't reload the image.
+    @Published var previewPixels: CGFloat = 0
     /// Lets the app resize the window in the same pass as the layout change, so nothing jumps.
     var onPreviewToggle: ((Bool) -> Void)?
     /// Whether there is so little room that opening the preview has to move the panel.
@@ -276,6 +278,7 @@ struct Launcher: View {
                 folderBar
                 results
             }
+            .modifier(PaneFrame(sizes: store.panes, pane: .list))
             if store.previewOpen { preview }
         }
         .padding()
@@ -285,7 +288,8 @@ struct Launcher: View {
     /// macOS 26 and later: separate panes of glass floating over the desktop.
     private var glassLayout: some View {
         GlassGroup {
-            HStack(spacing: LiquidGlass.gap) {
+            // Aligned at the top, because the panes can have different heights
+            HStack(alignment: .top, spacing: LiquidGlass.gap) {
                 VStack(alignment: .leading, spacing: LiquidGlass.gap) {
                     HStack(spacing: LiquidGlass.gap) {
                         HStack {
@@ -300,18 +304,25 @@ struct Launcher: View {
                         // Keeps room for the actions button, which is drawn on top so its menu can expand
                         Color.clear.frame(width: LiquidGlass.controlSize, height: LiquidGlass.controlSize)
                     }
-                    folderBar
+                    // Keeps room for the folder buttons, which are drawn on top (see below)
+                    Text(" ").padding(.vertical, 7).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 8) { results }
                         .padding(12)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .glassPane(in: RoundedRectangle(cornerRadius: LiquidGlass.paneRadius, style: .continuous))
                 }
+                .modifier(PaneFrame(sizes: store.panes, pane: .list))
                 if store.previewOpen {
                     preview
-                        .padding(12)
                         .glassPane(in: RoundedRectangle(cornerRadius: LiquidGlass.paneRadius, style: .continuous))
                 }
             }
+        }
+        // On top of the panes rather than between them, because panes would bend the image of these buttons
+        .overlay(alignment: .topLeading) {
+            folderBar
+                .padding(.top, LiquidGlass.controlSize + LiquidGlass.gap)
+                .modifier(PaneFrame(sizes: store.panes, pane: .list))
         }
         // While the menu is open, a click anywhere else only closes it
         .overlay {
@@ -321,7 +332,7 @@ struct Launcher: View {
         }
         .overlay(alignment: .topTrailing) {
             // Stays above the list, where its button was, when the preview is attached on the right
-            actionMenu.padding(.trailing, store.previewOpen ? store.previewWidth + LiquidGlass.gap : 0)
+            actionMenu.modifier(BesidePreview(sizes: store.panes, previewOpen: store.previewOpen))
         }
         .padding(LiquidGlass.margin)
         .ignoresSafeArea()             // the hidden title bar would otherwise push everything down
@@ -338,11 +349,12 @@ struct Launcher: View {
         }
     }
 
-    /// The attached preview. Its total width is fixed, so widening the window by the same amount
+    /// The attached preview. Its total size is fixed, so widening the window by the same amount
     /// leaves the list exactly where it was.
     private var preview: some View {
-        ScreenshotPreview(shot: store.current) { store.previewOpen = false }
-            .frame(width: store.previewWidth - (LiquidGlass.isSupported ? 24 : 0))   // 24: the glass pane's padding
+        ScreenshotPreview(shot: store.current, pixels: store.previewPixels) { store.previewOpen = false }
+            .padding(LiquidGlass.isSupported ? 12 : 0)     // the glass pane's padding, part of its size
+            .modifier(PaneFrame(sizes: store.panes, pane: .preview))
     }
 
     private var searchField: some View {
@@ -353,20 +365,25 @@ struct Launcher: View {
     }
 
     private var folderBar: some View {
-        ScrollView(.horizontal) {
-            HStack {
-                chip("All", nil)
-                ForEach(store.folders, id: \.self) { chip($0.lastPathComponent, $0) }
-                Button("+ Folder") {
-                    if let n = ask("New folder name", "") {
-                        store.attempt { try fm.createDirectory(at: root.appendingPathComponent(n), withIntermediateDirectories: false) }
+        // Its own group: glass is drawn by the nearest group, and the one around the panes would draw these
+        // buttons outside the clipped area, across the preview
+        GlassGroup {
+            ScrollView(.horizontal) {
+                HStack {
+                    chip("All", nil)
+                    ForEach(store.folders, id: \.self) { chip($0.lastPathComponent, $0) }
+                    Button("+ Folder") {
+                        if let n = ask("New folder name", "") {
+                            store.attempt { try fm.createDirectory(at: root.appendingPathComponent(n), withIntermediateDirectories: false) }
+                        }
                     }
+                    .folderChip(selected: false)
                 }
-                .folderChip(selected: false)
+                .background(OverlayScrollBars())
             }
-            .background(OverlayScrollBars())
+            .unclippedGlass()
         }
-        .unclippedGlass()
+        .clippedSideways()
     }
 
     @ViewBuilder private var results: some View {
@@ -391,6 +408,7 @@ struct Launcher: View {
             }
         }
         Text("↑↓ select   ↩ open   ⌘↩ copy   ⌘Z undo trash   esc close").font(.caption).foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)   // wraps in a narrow list instead of being cut off
     }
 
     /// Folder button; screenshots can be dropped onto it.
@@ -410,7 +428,9 @@ struct Launcher: View {
         return HStack {
             Thumbnail(shot: shot)
             VStack(alignment: .leading) {
-                Text(url.lastPathComponent).lineLimit(1)
+                // In a narrow list the name continues on the next line. It is never shortened to "Screensh…"
+                // or drawn smaller; the row grows instead.
+                Text(url.lastPathComponent).fixedSize(horizontal: false, vertical: true)
                 Text(shot.date, style: .date).font(.caption).foregroundColor(.secondary)
             }
             Spacer()
@@ -490,15 +510,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var status: NSStatusItem!
     var hotKey: EventHotKeyRef?
     /// How the panel was changed to fit the preview, so closing it can undo exactly that.
-    private var previewResize: (growth: CGFloat, shift: CGFloat, x: CGFloat)?
+    /// `listWidth` is the list's width before and after, which only differ if it had to make room.
+    /// `shift` leads back to the old position, and `corner` is the top left corner right after opening.
+    private var previewResize: (listWidth: (before: CGFloat, after: CGFloat), shift: CGVector, corner: CGPoint)?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         do { try fm.createDirectory(at: root, withIntermediateDirectories: true) }
         catch { store.error = error.localizedDescription }
 
         // A floating, title-less panel that behaves like Spotlight
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
-                        styleMask: [.titled, .fullSizeContentView, .resizable, .nonactivatingPanel],
+        // Not .resizable: the panes have their own resize handles (see PaneResizing.swift)
+        panel = NSPanel(contentRect: NSRect(origin: .zero, size: PaneGeometry.windowSize(store.panes.value, previewOpen: false)),
+                        styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
                         backing: .buffered, defer: false)
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
@@ -507,11 +530,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         LiquidGlass.prepare(panel)
-        panel.contentView = NSHostingView(rootView: Launcher(store: store))
+        // The interface, with the resize handles on top of it
+        let content = NSView(frame: NSRect(origin: .zero, size: panel.frame.size))
+        let host = NSHostingView(rootView: Launcher(store: store)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading))
+        host.sizingOptions = []        // we size the window ourselves
+        let handles = ResizeOverlay(store: store)
+        handles.onEnd = { [weak self] pane, edges in self?.didResize(pane, edges) }
+        for view in [host, handles] {
+            view.frame = content.bounds
+            view.autoresizingMask = [.width, .height]
+            content.addSubview(view)
+        }
+        panel.contentView = content
         store.onPreviewToggle = { [weak self] open in self?.resizeForPreview(open) }
         store.previewMovesPanel = { [weak self] in
-            guard let self, let edges = self.screenEdges() else { return false }
-            return edges.right - self.panel.frame.maxX - LiquidGlass.gap < PreviewLayout.minWidth
+            guard let self, let layout = self.previewLayout() else { return false }
+            return layout.frame.minX != self.panel.frame.minX || layout.frame.maxY != self.panel.frame.maxY
         }
 
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -572,6 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.previewOpen = false // before centering, as it changes the panel's width
         store.actionError = nil   // don't greet the user with an old failure
         store.reload()            // also picks up a changed save location
+        fitListToScreen()         // the panel may have been enlarged on a bigger display
         panel.center()
         panel.makeKeyAndOrderFront(nil)
         panel.invalidateShadow()
@@ -580,31 +616,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// How far the panel may reach. The glass window has a transparent margin, which may hang over the screen edge.
     private func screenEdges() -> (left: CGFloat, right: CGFloat)? {
         guard let screen = (panel.screen ?? NSScreen.main)?.visibleFrame else { return nil }
-        let margin = LiquidGlass.isSupported ? LiquidGlass.margin : 0
-        return (screen.minX - margin, screen.maxX + margin)
+        return (screen.minX - PaneGeometry.overhang, screen.maxX + PaneGeometry.overhang)
     }
-    /// Widens the panel to the right for the preview, or takes that space away again.
-    private func resizeForPreview(_ open: Bool) {
-        var frame = panel.frame
-        if open {
-            guard let (left, right) = screenEdges() else { return }
+    /// Shrinks the list if it is larger than the screen, which happens after unplugging a display.
+    private func fitListToScreen() {
+        guard let screen = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let insets = PaneGeometry.insets, smallest = PaneGeometry.minSize(.list)
+        var sizes = store.panes.value
+        sizes.list.width = max(min(sizes.list.width, screen.width + 2 * PaneGeometry.overhang - insets.left - insets.right), smallest.width)
+        sizes.list.height = max(min(sizes.list.height, screen.height - insets.top - insets.bottom), smallest.height)
+        guard sizes != store.panes.value else { return }
+        store.panes.value = sizes
+        panel.setFrame(NSRect(origin: panel.frame.origin, size: PaneGeometry.windowSize(sizes, previewOpen: false)), display: true)
+    }
+    /// Sizes and window frame for opening the preview next to the list.
+    private func previewLayout() -> (sizes: PaneSizes.Value, frame: NSRect)? {
+        guard let (left, right) = screenEdges(), let screen = (panel.screen ?? NSScreen.main)?.visibleFrame else { return nil }
+        let panes = store.panes, insets = PaneGeometry.insets
+        var sizes = panes.value, frame = panel.frame, top = frame.maxY
+        if let width = panes.preferredPreviewWidth {
+            // A width the user chose is kept, even if the panel has to move left for it. Only the screen limits it.
+            let available = right - left - insets.left - insets.right - sizes.list.width - LiquidGlass.gap
+            sizes.preview.width = max(min(width, available), PreviewLayout.minWidth).rounded(.down)
+        } else {
             // Prefer a narrower preview over moving the panel, which would pull the list from under the pointer
             let room = right - frame.maxX - LiquidGlass.gap
-            store.previewWidth = min(max(room, PreviewLayout.minWidth), PreviewLayout.idealWidth)
-            let oldWidth = frame.width, oldX = frame.minX
-            // If even the minimum doesn't fit, move left; on a very small screen the list gives up some width
-            frame.size.width = max(min(oldWidth + LiquidGlass.gap + store.previewWidth, right - left), oldWidth)
-            if frame.maxX > right { frame.origin.x = max(right - frame.width, left) }
-            previewResize = (frame.width - oldWidth, oldX - frame.minX, frame.minX)
-        } else {
-            guard let change = previewResize else { return }
-            previewResize = nil
-            // The lower limit matters if the user made the window narrower while the preview was open
-            frame.size.width = max(frame.width - change.growth, 320)
-            // Move back only if the user hasn't moved the window in the meantime
-            if frame.minX == change.x { frame.origin.x += change.shift }
+            sizes.preview.width = min(max(room, PreviewLayout.minWidth), PreviewLayout.idealWidth).rounded(.down)
         }
-        panel.setFrame(frame, display: true)
+        sizes.preview.height = sizes.list.height
+        // As tall as the user last made it; the panel moves up if that doesn't fit below its top
+        if LiquidGlass.isSupported, let height = panes.preferredPreviewHeight {
+            sizes.preview.height = max(min(height, screen.height - insets.top), PaneGeometry.minSize(.preview).height).rounded(.down)
+            let needed = screen.minY + insets.top + sizes.preview.height
+            if needed > top { top = min(needed.rounded(.up), max(screen.maxY, top)) }
+        }
+        // If it doesn't fit, move left; on a very small screen the list gives up some width
+        let excess = PaneGeometry.windowSize(sizes, previewOpen: true).width - (right - left)
+        if excess > 0 { sizes.list.width = max(sizes.list.width - excess, PaneGeometry.minSize(.list).width).rounded(.down) }
+        frame.size = PaneGeometry.windowSize(sizes, previewOpen: true)
+        if frame.maxX > right { frame.origin.x = max(right - frame.width, left) }
+        frame.origin.y = top - frame.height      // the height follows the tallest pane
+        return (sizes, frame)
+    }
+    /// Makes room for the preview, or takes that space away again.
+    private func resizeForPreview(_ open: Bool) {
+        let old = panel.frame, panes = store.panes
+        if open {
+            guard let (sizes, frame) = previewLayout() else { return }
+            previewResize = ((panes.value.list.width, sizes.list.width),
+                             CGVector(dx: old.minX - frame.minX, dy: old.maxY - frame.maxY),
+                             CGPoint(x: frame.minX, y: frame.maxY))
+            panes.value = sizes
+            panel.setFrame(frame, display: true)
+            updatePreviewPixels()
+        } else {
+            var sizes = panes.value, frame = old, top = old.maxY
+            // Give the list back what it gave up, unless the user has resized it since
+            if let change = previewResize, sizes.list.width == change.listWidth.after { sizes.list.width = change.listWidth.before }
+            frame.size = PaneGeometry.windowSize(sizes, previewOpen: false)
+            // Move back only if the user hasn't moved the window in the meantime
+            if let change = previewResize, old.minX == change.corner.x, top == change.corner.y {
+                frame.origin.x += change.shift.dx
+                top += change.shift.dy
+                // The list may have been widened since, and must not end up beyond the screen edge
+                if let (_, right) = screenEdges(), frame.maxX > right { frame.origin.x = max(right - frame.width, change.corner.x) }
+            }
+            previewResize = nil
+            frame.origin.y = top - frame.height      // the top stays in place
+            panes.value = sizes
+            panel.setFrame(frame, display: true)
+        }
+    }
+    /// Called after the user resized a pane. Remembers the preview's size for the next time it opens,
+    /// and saves the sizes for the next time the app starts.
+    private func didResize(_ pane: Pane, _ edges: ResizeEdges) {
+        store.panes.save(pane, edges)
+        guard pane == .preview else { return }
+        let size = store.panes.value.preview
+        // Only what was dragged: the other dimension may have been limited by the screen, not chosen
+        if !edges.isDisjoint(with: [.left, .right]) { store.panes.preferredPreviewWidth = size.width }
+        if !edges.isDisjoint(with: [.top, .bottom]) { store.panes.preferredPreviewHeight = size.height }
+        updatePreviewPixels()
+    }
+    /// Lets the preview load a sharper image if it has become larger.
+    private func updatePreviewPixels() {
+        let size = store.panes.value.preview
+        store.previewPixels = max(size.width, size.height) * panel.backingScaleFactor
     }
     @objc func toggleLogin(_ item: NSMenuItem) {
         do {

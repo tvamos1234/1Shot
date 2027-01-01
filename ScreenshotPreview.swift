@@ -33,8 +33,17 @@ enum PreviewError: LocalizedError {
 
 /// Decodes screenshots at preview size and keeps the most recent ones.
 enum PreviewLoader {
-    /// Longest side in pixels: sharp on a Retina display at the size of the pane.
+    /// Longest side in pixels: sharp on a Retina display at the normal size of the pane.
     private static let maxPixels = 1600
+    /// Limit for a pane that was made very large, so memory use stays reasonable.
+    private static let largestPixels = 6400
+    /// Resolution to decode at for a pane of this size. Goes up in steps of two, so that most changes
+    /// of size can keep using the image that is already loaded.
+    static func resolution(for pixels: CGFloat) -> Int {
+        var result = maxPixels
+        while CGFloat(result) < pixels, result < largestPixels { result *= 2 }
+        return result
+    }
     /// Limited by memory (64 MB) rather than count, because image sizes vary a lot. Thread-safe.
     private static let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>(); c.totalCostLimit = 64 * 1024 * 1024; return c
@@ -42,7 +51,7 @@ enum PreviewLoader {
 
     /// Being `nonisolated` and `async`, this runs off the main thread, yet is still cancelled together
     /// with the view's task (a detached task would not be).
-    nonisolated static func load(_ url: URL) async throws -> ImageBox {
+    nonisolated static func load(_ url: URL, resolution: Int) async throws -> ImageBox {
         // Holding an arrow key passes many screenshots; only decode the one it stops at
         try await Task.sleep(nanoseconds: 60_000_000)
 
@@ -52,16 +61,21 @@ enum PreviewLoader {
         }
         // The modification date is in the key so an edited screenshot isn't shown in its old version
         let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let key = "\(url.path)|\(modified)" as NSString
+        let key = "\(url.path)|\(modified)|\(resolution)" as NSString
         if let hit = cache.object(forKey: key) { return ImageBox(image: hit) }
 
         let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                        kCGImageSourceCreateThumbnailWithTransform: true,   // respect the photo's rotation
                        kCGImageSourceShouldCacheImmediately: true,         // decode here, not while drawing
-                       kCGImageSourceThumbnailMaxPixelSize: maxPixels] as CFDictionary
+                       kCGImageSourceThumbnailMaxPixelSize: resolution] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { throw PreviewError.unreadable }
-        let image = NSImage(cgImage: cg, size: .zero)      // .zero: one point per pixel
+        // One point per pixel of the original file, even if decoded smaller. The view needs this to know how
+        // far it can be enlarged. Comparing the longest sides works for rotated photos too.
+        let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let original = max(info?[kCGImagePropertyPixelWidth] as? CGFloat ?? 0, info?[kCGImagePropertyPixelHeight] as? CGFloat ?? 0)
+        let scale = max(original / CGFloat(max(cg.width, cg.height)), 1)
+        let image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) * scale, height: CGFloat(cg.height) * scale))
         cache.setObject(image, forKey: key, cost: cg.bytesPerRow * cg.height)
         return ImageBox(image: image)
     }
@@ -71,6 +85,8 @@ enum PreviewLoader {
 /// the pane then stays open, so the window doesn't change size while the user types.
 struct ScreenshotPreview: View {
     let shot: Shot?
+    /// Longest side of the pane in pixels, which decides how sharp the image must be.
+    let pixels: CGFloat
     let close: () -> Void
 
     /// Outcome of the last load. It remembers which screenshot it belongs to, so the previous image is
@@ -100,9 +116,12 @@ struct ScreenshotPreview: View {
             }
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        // Restarts for each screenshot and is cancelled when the pane closes
-        .task(id: shot?.id) { await load() }
+        // Restarts for each screenshot and is cancelled when the pane closes. Also restarts when the pane
+        // has outgrown the image; the current one stays visible until the sharper one is ready.
+        .task(id: LoadID(shot: shot?.id, resolution: resolution)) { await load() }
     }
+    private struct LoadID: Equatable { let shot: String?; let resolution: Int }
+    private var resolution: Int { PreviewLoader.resolution(for: pixels) }
 
     @ViewBuilder private var content: some View {
         if let shot {
@@ -134,7 +153,7 @@ struct ScreenshotPreview: View {
     private func load() async {
         guard let shot else { loaded = nil; return }
         do {
-            let image = try await PreviewLoader.load(shot.url).image
+            let image = try await PreviewLoader.load(shot.url, resolution: resolution).image
             if Task.isCancelled { return }      // another screenshot was selected in the meantime
             loaded = Loaded(id: shot.id, image: image, message: nil)
         } catch {

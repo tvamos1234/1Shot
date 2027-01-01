@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 APP="$HOME/Applications/1Shot.app"
 mkdir -p "$APP/Contents/MacOS"
 
-swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos13.0" main.swift LiquidGlass.swift ScreenshotPreview.swift -o "$APP/Contents/MacOS/1Shot"
+swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos13.0" main.swift LiquidGlass.swift ScreenshotPreview.swift PaneResizing.swift -o "$APP/Contents/MacOS/1Shot"
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
