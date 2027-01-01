@@ -950,7 +950,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard !event.isARepeat, let url = s.current?.url else { return nil }
                 // After a failure the panel stays, so that the message can be read
                 if event.modifierFlags.contains(.command) { if s.copy(url) { self.hideAfterMessage() } }
-                else if s.openFile(url) { self.panel.orderOut(nil) }
+                else if s.openFile(url) {
+                    (self.panel as? DragAnywherePanel)?.stayAwayFromPreviousApp()
+                    self.panel.orderOut(nil)
+                }
             default: return event
             }
             return nil
