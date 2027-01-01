@@ -131,6 +131,10 @@ final class Store: ObservableObject {
     private var treeWatcher: (stream: FSEventStreamRef, paths: [String])?
     private var captureWatcher: (path: String, source: DispatchSourceFileSystemObject)?
     private var pending: DispatchWorkItem?
+    /// For looking up new screenshots. Separate from `queue`, so that they never wait for a full scan.
+    private let arrivalQueue = DispatchQueue(label: "1shot.arrivals", qos: .userInitiated)
+    /// Screenshots listed by `addNewCaptures`, until a scan that started later has had the chance to find them.
+    private var arrivals: [(shot: Shot, time: DispatchTime)] = []
     var visible: [Shot] {
         // A folder also shows what is in its subfolders. The slash keeps "Work" from matching "Work 2".
         let inside = folder.map { $0.path + "/" }
@@ -144,6 +148,7 @@ final class Store: ObservableObject {
     func reload() {
         let capture = captureFolder()
         queue.async {
+            let started = DispatchTime.now()
             var found: [Shot] = [], dirs: [Folder] = [], problem: String?
             let keys: Set<URLResourceKey> = [.creationDateKey, .isDirectoryKey, .isPackageKey]
             /// `folder` is nil for a capture folder elsewhere, whose subfolders are left alone.
@@ -186,6 +191,11 @@ final class Store: ObservableObject {
                 return a.path.lexicographicallyPrecedes(b.path) { $0.localizedStandardCompare($1) == .orderedAscending }
             }
             DispatchQueue.main.async {
+                // A screenshot taken during this scan may have been missed by it. Don't let it vanish from the
+                // list until the next scan, unless it is really gone.
+                self.arrivals.removeAll { $0.time <= started }
+                for (shot, _) in self.arrivals where fm.fileExists(atPath: shot.url.path)
+                    && !found.contains(where: { isSamePlace($0.url, shot.url) }) { found.append(shot) }
                 let sorted = found.sorted { $0.date > $1.date }
                 // A new screenshot moves every row down. Keep the one being previewed selected, or the
                 // preview would switch to another image by itself.
@@ -200,7 +210,7 @@ final class Store: ObservableObject {
                     self.actionError = "Can't move \(prompt.url.lastPathComponent): it was moved or deleted."
                 }
                 self.watchTrees()
-                self.watchCapture(captureDone ? nil : capture.path)
+                self.watchCapture(capture.path)
             }
         }
     }
@@ -240,21 +250,59 @@ final class Store: ObservableObject {
         }
         if isVisible { scheduleReload() }
     }
-    /// Watches the capture folder if the event stream doesn't cover it (nil if it does). Only the folder itself:
-    /// an event stream would also report everything that happens in its subfolders.
-    private func watchCapture(_ path: String?) {
+    /// Watches the capture folder, so that new screenshots are listed at once. The event stream may cover it too,
+    /// but that leads to a full scan, which takes longer. Only the folder itself: an event stream would also
+    /// report everything that happens in its subfolders.
+    private func watchCapture(_ path: String) {
         guard path != captureWatcher?.path else { return }
         captureWatcher?.source.cancel()
         captureWatcher = nil
-        guard let path else { return }
         let fd = open(path, O_EVTONLY)
         if fd < 0 { return }
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
-        source.setEventHandler { [weak self] in self?.scheduleReload() }
+        source.setEventHandler { [weak self, unowned source] in
+            guard let self else { return }
+            if source.data.isDisjoint(with: [.rename, .delete]) {
+                self.addNewCaptures(in: path)
+            } else {
+                // The folder itself was moved or deleted. Let go of it, so that the next scan watches whatever
+                // is at this path by then.
+                source.cancel()
+                self.captureWatcher = nil
+            }
+            self.scheduleReload()      // also notices what was removed or renamed
+        }
         source.setCancelHandler { close(fd) }
         source.resume()
         captureWatcher = (path, source)
+    }
+    /// Lists new screenshots right away, without waiting for the full scan that follows. This only looks at the
+    /// names in one folder, and only at the files that aren't listed yet, so it is fast even if the Desktop
+    /// contains a lot. macOS writes a screenshot to a hidden file first, so what is found here is complete.
+    private func addNewCaptures(in path: String) {
+        let known = Set(shots.map(\.id))
+        arrivalQueue.async {
+            // If the folder can't be read, the full scan reports that
+            guard let items = try? fm.contentsOfDirectory(at: URL(fileURLWithPath: path, isDirectory: true),
+                                                          includingPropertiesForKeys: nil, options: .skipsHiddenFiles) else { return }
+            let new = items.filter { !known.contains($0.path) && imageTypes.contains($0.pathExtension.lowercased()) && isScreenshot($0) }
+                .map { Shot(url: $0, date: (try? $0.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast) }
+            guard !new.isEmpty else { return }
+            DispatchQueue.main.async {
+                // Meanwhile it may have been listed by a scan, or moved or trashed by the user
+                let added = new.filter { shot in
+                    fm.fileExists(atPath: shot.url.path) && !self.shots.contains { isSamePlace($0.url, shot.url) }
+                }
+                guard !added.isEmpty else { return }
+                let now = DispatchTime.now()
+                self.arrivals += added.map { ($0, now) }
+                let sorted = (self.shots + added).sorted { $0.date > $1.date }
+                // As after a scan: what is open is about the selected screenshot, so that has to stay selected
+                if self.previewOpen || self.menuOpen || self.movePrompt != nil { self.updateShots { $0 = sorted } }
+                else { self.shots = sorted }
+            }
+        }
     }
     /// Debounce: a burst of file events causes a single rescan.
     private func scheduleReload() {
@@ -351,6 +399,10 @@ final class Store: ObservableObject {
             cache.setObject(image, forKey: shot.thumbnailKey)
         }
         updateShots { list in
+            // The folder watcher may have listed it at its new place already. Don't list it twice.
+            if !isSamePlace(old, shot.url), list.contains(where: { isSamePlace($0.url, old) }) {
+                list.removeAll { isSamePlace($0.url, shot.url) }
+            }
             if let i = list.firstIndex(where: { isSamePlace($0.url, old) }) { list[i] = shot }
             else if !list.contains(where: { isSamePlace($0.url, shot.url) }) {
                 list.insert(shot, at: list.firstIndex { $0.date < shot.date } ?? list.endIndex)
@@ -797,10 +849,11 @@ struct Launcher: View {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let store = Store()
     var panel: NSPanel!
     var status: NSStatusItem!
+    private var instantItem: NSMenuItem!
     var hotKey: EventHotKeyRef?
     /// How the panel was changed to fit the preview, so closing it can undo exactly that.
     /// `listWidth` is the list's width before and after, which only differ if it had to make room.
@@ -864,6 +917,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Show / Hide (⌃⌥S)", action: #selector(toggle), keyEquivalent: "")
         let login = menu.addItem(withTitle: "Start at Login", action: #selector(toggleLogin(_:)), keyEquivalent: "")
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        // Turns off the floating thumbnail of macOS, which delays screenshots (see InstantScreenshots.swift)
+        // A failure is only logged: the menu then shows that it is off, and choosing it there says why
+        do { try InstantScreenshots.turnOnAtFirstLaunch() } catch { NSLog("1Shot: %@", error.localizedDescription) }
+        instantItem = menu.addItem(withTitle: "Show Screenshots Instantly", action: #selector(toggleInstant(_:)), keyEquivalent: "")
+        instantItem.toolTip = "Turns off the floating thumbnail that macOS shows after a screenshot. Screenshots are only saved once that is gone."
+        menu.delegate = self      // updates the check mark
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         status.menu = menu
 
@@ -1091,6 +1150,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else { try SMAppService.mainApp.register() }
         } catch { store.error = error.localizedDescription }
         item.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+    /// The thumbnail can also be turned on or off in macOS itself, so look it up each time the menu opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        instantItem.state = InstantScreenshots.isOn ? .on : .off
+    }
+    @objc func toggleInstant(_ item: NSMenuItem) {
+        do { try InstantScreenshots.set(!InstantScreenshots.isOn) }
+        catch {
+            // The panel may be closed, so a message in there could go unnoticed
+            NSApp.activate(ignoringOtherApps: true)
+            NSAlert(error: error).runModal()
+        }
     }
 }
 let app = NSApplication.shared
