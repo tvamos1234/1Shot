@@ -11,6 +11,8 @@ struct Shot: Identifiable, Equatable {
     let url: URL
     let date: Date
     var id: String { url.path }
+    /// Key of this screenshot's thumbnail in `cache`. The preview uses it too, while it loads.
+    var thumbnailKey: NSString { "\(id)|\(date.timeIntervalSince1970)" as NSString }
 }
 /// Remembers one trashed screenshot, so Cmd-Z can put it back.
 struct TrashedShot {
@@ -50,6 +52,25 @@ final class Store: ObservableObject {
     @Published var actionError: String?
     @Published var opened = 0            // bumps each time the panel opens
     @Published var menuOpen = false      // the glass actions menu
+    /// Whether the preview pane is attached to the panel. It shows `current`, so it needs no URL of its own.
+    @Published var previewOpen = false {
+        didSet { if previewOpen != oldValue { onPreviewToggle?(previewOpen) } }
+    }
+    @Published var previewWidth = PreviewLayout.idealWidth   // set by the app to what fits on the screen
+    /// Lets the app resize the window in the same pass as the layout change, so nothing jumps.
+    var onPreviewToggle: ((Bool) -> Void)?
+    /// Whether there is so little room that opening the preview has to move the panel.
+    var previewMovesPanel: (() -> Bool)?
+    /// Opens the preview for the selected screenshot. Does nothing if it is already open.
+    func openPreview() {
+        guard !previewOpen else { return }
+        guard previewMovesPanel?() == true else { previewOpen = true; return }
+        // Moving the panel between the two clicks of a double-click would make the second one miss,
+        // so in this case only, wait until a double-click is no longer possible
+        DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval) { [weak self] in
+            self?.previewOpen = true
+        }
+    }
     private let queue = DispatchQueue(label: "1shot.scan", qos: .utility)
     private var watchers: [String: DispatchSourceFileSystemObject] = [:]
     private var pending: DispatchWorkItem?
@@ -87,7 +108,10 @@ final class Store: ObservableObject {
             scan(root, onlyTagged: false)
             if capture.standardizedFileURL.path != root.path { scan(capture, onlyTagged: true) }
             DispatchQueue.main.async {
-                self.shots = found.sorted { $0.date > $1.date }
+                let sorted = found.sorted { $0.date > $1.date }
+                // A new screenshot moves every row down. Keep the one being previewed selected, or the
+                // preview would switch to another image by itself.
+                if self.previewOpen { self.updateShots { $0 = sorted } } else { self.shots = sorted }
                 self.folders = dirs.sorted { $0.lastPathComponent < $1.lastPathComponent }
                 if let f = self.folder, !dirs.contains(where: { $0.path == f.path }) { self.folder = nil }
                 self.error = problem
@@ -218,7 +242,7 @@ struct Thumbnail: View {
         }
         .frame(width: 96, height: 60)
         .task(id: shot.id) {
-            let key = "\(shot.id)|\(shot.date.timeIntervalSince1970)" as NSString
+            let key = shot.thumbnailKey
             if let hit = cache.object(forKey: key) { image = hit; return }
             let url = shot.url
             image = await Task.detached(priority: .utility) { () -> ImageBox in
@@ -246,10 +270,13 @@ struct Launcher: View {
 
     /// macOS 13 to 15: everything on one ordinary window.
     private var classicLayout: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            searchField
-            folderBar
-            results
+        HStack(spacing: LiquidGlass.gap) {
+            VStack(alignment: .leading, spacing: 8) {
+                searchField
+                folderBar
+                results
+            }
+            if store.previewOpen { preview }
         }
         .padding()
         .onChange(of: store.opened) { _ in typing = true }
@@ -258,25 +285,32 @@ struct Launcher: View {
     /// macOS 26 and later: separate panes of glass floating over the desktop.
     private var glassLayout: some View {
         GlassGroup {
-            VStack(alignment: .leading, spacing: LiquidGlass.gap) {
-                HStack(spacing: LiquidGlass.gap) {
-                    HStack {
-                        Image(systemName: "magnifyingglass").font(.title2).foregroundColor(.secondary)
-                        searchField
+            HStack(spacing: LiquidGlass.gap) {
+                VStack(alignment: .leading, spacing: LiquidGlass.gap) {
+                    HStack(spacing: LiquidGlass.gap) {
+                        HStack {
+                            Image(systemName: "magnifyingglass").font(.title2).foregroundColor(.secondary)
+                            searchField
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: LiquidGlass.controlSize)
+                        .contentShape(Capsule())
+                        .dragsGlassWindow()
+                        .glassPane(in: Capsule())
+                        // Keeps room for the actions button, which is drawn on top so its menu can expand
+                        Color.clear.frame(width: LiquidGlass.controlSize, height: LiquidGlass.controlSize)
                     }
-                    .padding(.horizontal, 16)
-                    .frame(height: LiquidGlass.controlSize)
-                    .contentShape(Capsule())
-                    .dragsGlassWindow()
-                    .glassPane(in: Capsule())
-                    // Keeps room for the actions button, which is drawn on top so its menu can expand
-                    Color.clear.frame(width: LiquidGlass.controlSize, height: LiquidGlass.controlSize)
+                    folderBar
+                    VStack(alignment: .leading, spacing: 8) { results }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .glassPane(in: RoundedRectangle(cornerRadius: LiquidGlass.paneRadius, style: .continuous))
                 }
-                folderBar
-                VStack(alignment: .leading, spacing: 8) { results }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .glassPane(in: RoundedRectangle(cornerRadius: LiquidGlass.paneRadius, style: .continuous))
+                if store.previewOpen {
+                    preview
+                        .padding(12)
+                        .glassPane(in: RoundedRectangle(cornerRadius: LiquidGlass.paneRadius, style: .continuous))
+                }
             }
         }
         // While the menu is open, a click anywhere else only closes it
@@ -285,7 +319,10 @@ struct Launcher: View {
                 Color.clear.contentShape(Rectangle()).onTapGesture { store.menuOpen = false }
             }
         }
-        .overlay(alignment: .topTrailing) { actionMenu }
+        .overlay(alignment: .topTrailing) {
+            // Stays above the list, where its button was, when the preview is attached on the right
+            actionMenu.padding(.trailing, store.previewOpen ? store.previewWidth + LiquidGlass.gap : 0)
+        }
         .padding(LiquidGlass.margin)
         .ignoresSafeArea()             // the hidden title bar would otherwise push everything down
         .onChange(of: store.opened) { _ in typing = true }
@@ -299,6 +336,13 @@ struct Launcher: View {
                 if let shot = store.current { shotActions(shot.url) { store.menuOpen = false } }
             }
         }
+    }
+
+    /// The attached preview. Its total width is fixed, so widening the window by the same amount
+    /// leaves the list exactly where it was.
+    private var preview: some View {
+        ScreenshotPreview(shot: store.current) { store.previewOpen = false }
+            .frame(width: store.previewWidth - (LiquidGlass.isSupported ? 24 : 0))   // 24: the glass pane's padding
     }
 
     private var searchField: some View {
@@ -390,9 +434,12 @@ struct Launcher: View {
         .contextMenu { shotActions(url) }
     }
 
-    /// Selects a clicked row. Does nothing if it is already selected (such as on the second half of a
-    /// double-click), which avoids a pointless redraw and leaves no stale `clickedID` behind.
+    /// Selects a clicked row and opens the preview. Selecting does nothing if it is already selected (such as
+    /// on the second half of a double-click), which avoids a pointless redraw and leaves no stale `clickedID` behind.
     private func select(_ i: Int, _ shot: Shot) {
+        // `defer` runs this last, on every path: after the selection changed, so the preview never flashes the
+        // previous screenshot, and also if the row was already selected, as the first one is from the start
+        defer { store.openPreview() }
         guard store.selected != i else { return }
         clickedID = shot.id
         store.selected = i
@@ -442,6 +489,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var panel: NSPanel!
     var status: NSStatusItem!
     var hotKey: EventHotKeyRef?
+    /// How the panel was changed to fit the preview, so closing it can undo exactly that.
+    private var previewResize: (growth: CGFloat, shift: CGFloat, x: CGFloat)?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         do { try fm.createDirectory(at: root, withIntermediateDirectories: true) }
@@ -459,6 +508,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         LiquidGlass.prepare(panel)
         panel.contentView = NSHostingView(rootView: Launcher(store: store))
+        store.onPreviewToggle = { [weak self] open in self?.resizeForPreview(open) }
+        store.previewMovesPanel = { [weak self] in
+            guard let self, let edges = self.screenEdges() else { return false }
+            return edges.right - self.panel.frame.maxX - LiquidGlass.gap < PreviewLayout.minWidth
+        }
 
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "📸"
@@ -484,7 +538,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case kVK_DownArrow: s.selected = min(s.selected + 1, max(s.visible.count - 1, 0))
             case kVK_UpArrow: s.selected = max(s.selected - 1, 0)
             case kVK_Escape:
-                if s.menuOpen { s.menuOpen = false } else { self.panel.orderOut(nil) }   // close the menu first
+                if s.menuOpen { s.menuOpen = false }                  // close the menu first
+                else if s.previewOpen { s.previewOpen = false }       // then the preview
+                else { self.panel.orderOut(nil) }
             case kVK_Return:
                 guard let url = s.current?.url else { return nil }
                 if event.modifierFlags.contains(.command) { s.copy(url) } else { NSWorkspace.shared.open(url) }
@@ -513,12 +569,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.search = ""
         store.selected = 0
         store.menuOpen = false
+        store.previewOpen = false // before centering, as it changes the panel's width
         store.actionError = nil   // don't greet the user with an old failure
         store.reload()            // also picks up a changed save location
         panel.center()
         panel.makeKeyAndOrderFront(nil)
         panel.invalidateShadow()
         DispatchQueue.main.async { self.store.opened += 1 }   // focus the search field
+    }
+    /// How far the panel may reach. The glass window has a transparent margin, which may hang over the screen edge.
+    private func screenEdges() -> (left: CGFloat, right: CGFloat)? {
+        guard let screen = (panel.screen ?? NSScreen.main)?.visibleFrame else { return nil }
+        let margin = LiquidGlass.isSupported ? LiquidGlass.margin : 0
+        return (screen.minX - margin, screen.maxX + margin)
+    }
+    /// Widens the panel to the right for the preview, or takes that space away again.
+    private func resizeForPreview(_ open: Bool) {
+        var frame = panel.frame
+        if open {
+            guard let (left, right) = screenEdges() else { return }
+            // Prefer a narrower preview over moving the panel, which would pull the list from under the pointer
+            let room = right - frame.maxX - LiquidGlass.gap
+            store.previewWidth = min(max(room, PreviewLayout.minWidth), PreviewLayout.idealWidth)
+            let oldWidth = frame.width, oldX = frame.minX
+            // If even the minimum doesn't fit, move left; on a very small screen the list gives up some width
+            frame.size.width = max(min(oldWidth + LiquidGlass.gap + store.previewWidth, right - left), oldWidth)
+            if frame.maxX > right { frame.origin.x = max(right - frame.width, left) }
+            previewResize = (frame.width - oldWidth, oldX - frame.minX, frame.minX)
+        } else {
+            guard let change = previewResize else { return }
+            previewResize = nil
+            // The lower limit matters if the user made the window narrower while the preview was open
+            frame.size.width = max(frame.width - change.growth, 320)
+            // Move back only if the user hasn't moved the window in the meantime
+            if frame.minX == change.x { frame.origin.x += change.shift }
+        }
+        panel.setFrame(frame, display: true)
     }
     @objc func toggleLogin(_ item: NSMenuItem) {
         do {
