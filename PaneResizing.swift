@@ -104,33 +104,48 @@ enum PaneGeometry {
     /// How far the window may hang over the screen edge: the glass window's margin is invisible.
     static let overhang = LiquidGlass.isSupported ? LiquidGlass.margin : 0
 
-    /// The window size that exactly fits the panes.
-    static func windowSize(_ sizes: PaneSizes.Value, previewOpen: Bool) -> CGSize {
-        let width = sizes.list.width + (previewOpen ? LiquidGlass.gap + sizes.preview.width : 0)
+    /// Height of the green bar above the panes. Fits one line of text, or two small ones.
+    static let barHeight: CGFloat = 28
+    /// What the window gains while the bar is shown. The panes themselves keep their size, so the bar never
+    /// affects the sizes that are saved.
+    static let barSpace = barHeight + LiquidGlass.gap
+
+    /// Space between the top of the window and the panes.
+    static func topInset(barOpen: Bool) -> CGFloat { insets.top + (barOpen ? barSpace : 0) }
+
+    /// Total width of the visible panes.
+    static func panesWidth(_ sizes: PaneSizes.Value, previewOpen: Bool) -> CGFloat {
+        sizes.list.width + (previewOpen ? LiquidGlass.gap + sizes.preview.width : 0)
+    }
+
+    /// The window size that exactly fits the panes, and the bar if it is shown.
+    static func windowSize(_ sizes: PaneSizes.Value, previewOpen: Bool, barOpen: Bool) -> CGSize {
         let height = previewOpen ? max(sizes.list.height, sizes.preview.height) : sizes.list.height
-        return CGSize(width: width + insets.left + insets.right, height: height + insets.top + insets.bottom)
+        return CGSize(width: panesWidth(sizes, previewOpen: previewOpen) + insets.left + insets.right,
+                      height: height + topInset(barOpen: barOpen) + insets.bottom)
     }
 
     /// The area of each visible pane, measured from the top left of the window.
-    static func paneRects(_ sizes: PaneSizes.Value, previewOpen: Bool) -> [(pane: Pane, rect: CGRect)] {
+    static func paneRects(_ sizes: PaneSizes.Value, previewOpen: Bool, barOpen: Bool) -> [(pane: Pane, rect: CGRect)] {
         guard LiquidGlass.isSupported else {
             // One ordinary window: its own edges are the edges of the panes, which meet halfway the gap
-            let window = CGRect(origin: .zero, size: windowSize(sizes, previewOpen: previewOpen))
+            let window = CGRect(origin: .zero, size: windowSize(sizes, previewOpen: previewOpen, barOpen: barOpen))
             guard previewOpen else { return [(.list, window)] }
             let (list, preview) = window.divided(atDistance: insets.left + sizes.list.width + LiquidGlass.gap / 2, from: .minXEdge)
             return [(.list, list), (.preview, preview)]
         }
-        let list = CGRect(origin: CGPoint(x: insets.left, y: insets.top), size: sizes.list)
+        let top = topInset(barOpen: barOpen)
+        let list = CGRect(origin: CGPoint(x: insets.left, y: top), size: sizes.list)
         guard previewOpen else { return [(.list, list)] }
-        let preview = CGRect(origin: CGPoint(x: list.maxX + LiquidGlass.gap, y: insets.top), size: sizes.preview)
+        let preview = CGRect(origin: CGPoint(x: list.maxX + LiquidGlass.gap, y: top), size: sizes.preview)
         return [(.list, list), (.preview, preview)]
     }
 
     /// Result of dragging `edges` of `pane` by `delta` (x to the right, y upwards, as on the screen).
     /// Always calculated from the start of the drag. Adding up small steps would let the edge drift away
     /// from the pointer once a limit has been hit.
-    static func resize(_ start: PaneSizes.Value, window: CGRect, previewOpen: Bool, pane: Pane, edges: ResizeEdges,
-                       delta: CGVector, screen: CGRect) -> (sizes: PaneSizes.Value, window: CGRect) {
+    static func resize(_ start: PaneSizes.Value, window: CGRect, previewOpen: Bool, barOpen: Bool, pane: Pane,
+                       edges: ResizeEdges, delta: CGVector, screen: CGRect) -> (sizes: PaneSizes.Value, window: CGRect) {
         let old = start[pane], smallest = minSize(pane)
         var new = old
 
@@ -145,7 +160,7 @@ enum PaneGeometry {
 
         // Height. The panes are aligned at the top.
         let lowest = screen.minY - overhang
-        func bottom(_ size: CGSize) -> CGFloat { window.maxY - insets.top - insets.bottom - size.height }
+        func bottom(_ size: CGSize) -> CGFloat { window.maxY - topInset(barOpen: barOpen) - insets.bottom - size.height }
         if edges.contains(.top) {
             new.height = clamp(old.height + delta.dy, smallest.height, old.height, room: screen.maxY - window.maxY)
             // Lowering the top also lowers the other pane; stop before that is pushed off the screen
@@ -162,7 +177,7 @@ enum PaneGeometry {
         if !LiquidGlass.isSupported { sizes.list.height = new.height; sizes.preview.height = new.height }
 
         // The side opposite the dragged one stays where it is
-        let size = windowSize(sizes, previewOpen: previewOpen)
+        let size = windowSize(sizes, previewOpen: previewOpen, barOpen: barOpen)
         let x = edges.contains(.left) ? window.maxX - size.width : window.minX
         let top = edges.contains(.top) ? window.maxY + new.height - old.height : window.maxY
         return (sizes, CGRect(x: x, y: top - size.height, width: size.width, height: size.height))
@@ -237,8 +252,8 @@ final class ResizeOverlay: NSView {
             layer?.addSublayer(outline)
             outlines.append(outline)
         }
-        subscription = store.panes.$value.combineLatest(store.$previewOpen).sink { [weak self] sizes, previewOpen in
-            self?.placeOutlines(PaneGeometry.paneRects(sizes, previewOpen: previewOpen).map(\.rect))
+        subscription = store.panes.$value.combineLatest(store.$previewOpen, store.$barOpen).sink { [weak self] sizes, previewOpen, barOpen in
+            self?.placeOutlines(PaneGeometry.paneRects(sizes, previewOpen: previewOpen, barOpen: barOpen).map(\.rect))
         }
     }
     private func placeOutlines(_ rects: [CGRect]) {
@@ -258,7 +273,7 @@ final class ResizeOverlay: NSView {
 
     /// Which handle is at this point, if any.
     private func handle(at point: CGPoint) -> (pane: Pane, edges: ResizeEdges)? {
-        for (pane, rect) in PaneGeometry.paneRects(store.panes.value, previewOpen: store.previewOpen) {
+        for (pane, rect) in PaneGeometry.paneRects(store.panes.value, previewOpen: store.previewOpen, barOpen: store.barOpen) {
             guard rect.insetBy(dx: -Self.outside, dy: -Self.outside).contains(point) else { continue }
             func edges(within distance: CGFloat) -> (x: ResizeEdges, y: ResizeEdges) {
                 (point.x < rect.minX + distance ? .left : point.x > rect.maxX - distance ? .right : [],
@@ -345,7 +360,7 @@ final class ResizeOverlay: NSView {
         // The preview was closed or the panel was hidden halfway, e.g. with Esc: the drag no longer applies
         guard window.frame == drag.lastFrame, window.isVisible else { self.drag = nil; resetCursor(); return }
         let mouse = screenPoint(event)
-        let result = PaneGeometry.resize(drag.sizes, window: drag.window, previewOpen: store.previewOpen,
+        let result = PaneGeometry.resize(drag.sizes, window: drag.window, previewOpen: store.previewOpen, barOpen: store.barOpen,
                                          pane: drag.pane, edges: drag.edges,
                                          delta: CGVector(dx: mouse.x - drag.mouse.x, dy: mouse.y - drag.mouse.y),
                                          screen: screen)

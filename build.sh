@@ -18,7 +18,7 @@ set -e
 set -uo pipefail
 cd "$(dirname "$0")"
 APP="$HOME/Applications/1Shot.app"
-SOURCES=(main.swift LiquidGlass.swift ScreenshotPreview.swift PaneResizing.swift MovePrompt.swift)
+SOURCES=(main.swift LiquidGlass.swift ScreenshotPreview.swift PaneResizing.swift MovePrompt.swift FileHistory.swift MoveBar.swift WindowDragging.swift)
 MIN_MACOS="13.0"   # oldest macOS the app runs on
 MIN_SDK=26         # oldest SDK that knows the Liquid Glass APIs
 

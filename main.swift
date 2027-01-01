@@ -43,11 +43,6 @@ struct Folder: Identifiable, Equatable {
         return (["Desktop"] + path).joined(separator: " › ")
     }
 }
-/// Remembers one trashed screenshot, so Cmd-Z can put it back.
-struct TrashedShot {
-    let shot: Shot       // where it was, and its date (which decides its place in the list)
-    let trashURL: URL    // where it is now; the Trash may have renamed it to avoid a clash
-}
 /// Where macOS currently saves screenshots (Desktop unless the user changed it).
 func captureFolder() -> URL {
     if let path = UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location") {
@@ -64,11 +59,20 @@ func canonicalPath(_ url: URL) -> String? {
     // A fresh URL, because URLs cache their values
     try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.canonicalPathKey]).canonicalPath
 }
-/// Never overwrite a file: adds " 2", " 3"... if the name is taken.
-func freeURL(_ dir: URL, _ name: String, _ ext: String) -> URL {
+/// Whether two URLs lead to the same place, even if only one of them goes through a symbolic link (a rescan
+/// returns real paths). The file itself doesn't have to exist.
+func isSamePlace(_ a: URL, _ b: URL) -> Bool {
+    if a.path == b.path { return true }
+    guard a.lastPathComponent == b.lastPathComponent, let dir = canonicalPath(a.deletingLastPathComponent()) else { return false }
+    return dir == canonicalPath(b.deletingLastPathComponent())
+}
+/// Never overwrite a file: adds " 2", " 3"... if the name is taken by another file than `source`. (It can be taken
+/// by `source` itself when only upper and lower case differ.)
+func freeURL(_ dir: URL, _ name: String, _ ext: String, for source: URL) -> URL {
     var url = dir.appendingPathComponent(name).appendingPathExtension(ext)
     var n = 2
-    while fm.fileExists(atPath: url.path) {
+    let own = canonicalPath(source)
+    while fm.fileExists(atPath: url.path), own == nil || canonicalPath(url) != own {
         url = dir.appendingPathComponent("\(name) \(n)").appendingPathExtension(ext)
         n += 1
     }
@@ -91,11 +95,26 @@ final class Store: ObservableObject {
     @Published var previewOpen = false {
         didSet { if previewOpen != oldValue { onPreviewToggle?(previewOpen) } }
     }
+    /// Whether there is room for the green bar above the panes. What it says is in `bar`.
+    @Published private(set) var barOpen = false {
+        didSet { if barOpen != oldValue { onBarToggle?(barOpen) } }
+    }
+    let bar = MoveBar()                  // not @Published: progress must not redraw everything
+    private let history = FileHistory()
+    /// Reads a message aloud if VoiceOver is on.
+    var announce: ((String) -> Void)?
     let panes = PaneSizes()              // not @Published: resizing must not redraw everything
     /// Longest side of the preview in pixels. Only updated after a resize, so dragging doesn't reload the image.
     @Published var previewPixels: CGFloat = 0
     /// Lets the app resize the window in the same pass as the layout change, so nothing jumps.
     var onPreviewToggle: ((Bool) -> Void)?
+    var onBarToggle: ((Bool) -> Void)?
+    init() {
+        bar.onToggle = { [weak self] open in self?.barOpen = open }
+        history.onEvent = { [weak self] event in self?.handle(event) }
+    }
+    /// Call before quitting. Returns false if nothing is being moved; otherwise stops that and then calls `done`.
+    func stopMoving(_ done: @escaping () -> Void) -> Bool { history.stop(done) }
     /// Whether there is so little room that opening the preview has to move the panel.
     var previewMovesPanel: (() -> Bool)?
     /// Opens the preview for the selected screenshot. Does nothing if it is already open.
@@ -112,7 +131,6 @@ final class Store: ObservableObject {
     private var treeWatcher: (stream: FSEventStreamRef, paths: [String])?
     private var captureWatcher: (path: String, source: DispatchSourceFileSystemObject)?
     private var pending: DispatchWorkItem?
-    private var trashed: [TrashedShot] = []   // newest last; each Cmd-Z restores one
     var visible: [Shot] {
         // A folder also shows what is in its subfolders. The slash keeps "Work" from matching "Work 2".
         let inside = folder.map { $0.path + "/" }
@@ -254,46 +272,120 @@ final class Store: ObservableObject {
     /// Moves a screenshot to the Trash and remembers it for undo.
     func trash(_ url: URL) {
         // Not listed any more means it was already removed, e.g. by a click on an outdated row
-        guard let shot = shots.first(where: { $0.url == url }) else { return }
+        guard let shot = shots.first(where: { $0.url == url }), !refusesBusy(url) else { return }
         attempt {
             var result: NSURL?
             try fm.trashItem(at: url, resultingItemURL: &result)
+            bar.dismiss()
             // Without the new location it can't be restored from here, only from the Trash itself
-            if let trashURL = result as URL? { trashed.append(TrashedShot(shot: shot, trashURL: trashURL)) }
+            if let trashURL = result as URL? { history.record(.trash, from: url, to: trashURL, date: shot.date) }
             // Update the list now rather than waiting for the rescan
             updateShots { $0.removeAll { $0.id == shot.id } }
         }
     }
-    /// Puts the most recently trashed screenshot back. Returns false when there is nothing to undo.
-    func undoTrash() -> Bool {
-        guard let last = trashed.last else { return false }
-        menuOpen = false      // the menu acts on the selected screenshot, which may change below
+    func rename(_ url: URL, to name: String) {
+        guard !refusesBusy(url) else { return }
         attempt {
-            var dir = last.shot.url.deletingLastPathComponent()
-            if !fm.fileExists(atPath: dir.path) {
-                // Its folder was deleted or renamed since, so restore to the library instead
-                dir = root
-                try fm.createDirectory(at: root, withIntermediateDirectories: true)
-            }
-            // freeURL: another file may have taken the old name in the meantime
-            let target = freeURL(dir, last.shot.url.deletingPathExtension().lastPathComponent, last.shot.url.pathExtension)
-            do {
-                try fm.moveItem(at: last.trashURL, to: target)
-            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
-                // Gone for good: forget it, so the next Cmd-Z reaches the one before it
-                trashed.removeLast()
-                actionError = "Can't undo: \(last.shot.url.lastPathComponent) is no longer in the Trash."
-                return
-            }
-            // Only forgotten once restored, so after any other failure Cmd-Z can be tried again
-            trashed.removeLast()
-            let restored = Shot(url: target, date: last.shot.date)
-            updateShots { $0.insert(restored, at: $0.firstIndex { $0.date < restored.date } ?? $0.endIndex) }
-            // Highlight it, unless the current folder or search hides it
-            if let i = visible.firstIndex(of: restored) { selected = i }
+            let target = freeURL(url.deletingLastPathComponent(), name, url.pathExtension, for: url)
+            try fm.moveItem(at: url, to: target)
+            bar.dismiss()
+            let date = date(of: url)
+            history.record(.rename, from: url, to: target, date: date)
+            relocate(url, to: Shot(url: target, date: date))
         }
+    }
+    /// Moves a screenshot, showing progress and result in the bar. The folder is created if necessary.
+    func move(_ url: URL, to dir: URL) {
+        guard !isSamePlace(url, dir.appendingPathComponent(url.lastPathComponent)), !refusesBusy(url) else { return }
+        actionError = nil
+        history.move(url, to: dir, date: date(of: url))
+    }
+    /// Undoes the last move, rename or trashing. Returns false when there is nothing to undo.
+    func undo() -> Bool {
+        guard history.undo() else { return false }
+        menuOpen = false      // the menu acts on the selected screenshot, which may change
+        actionError = nil
         return true
     }
+    /// The Undo button in the bar: undoes the move that the bar is about.
+    func undo(_ action: FileAction) {
+        menuOpen = false
+        movePrompt = nil      // it may be about this very screenshot
+        actionError = nil
+        history.undo(action)
+    }
+
+    private func date(of url: URL) -> Date { shots.first { isSamePlace($0.url, url) }?.date ?? .distantPast }
+    /// A file on its way to another disk can't be used for anything else until it is there.
+    private func refusesBusy(_ url: URL) -> Bool {
+        guard history.isBusy(url) else { return false }
+        actionError = "\(url.lastPathComponent) is still being moved."
+        return true
+    }
+    /// Updates the list at once after a move, rather than waiting for the rescan.
+    private func relocate(_ old: URL, to shot: Shot) {
+        if let i = shots.firstIndex(where: { isSamePlace($0.url, old) }), let image = cache.object(forKey: shots[i].thumbnailKey) {
+            cache.setObject(image, forKey: shot.thumbnailKey)
+        }
+        updateShots { list in
+            if let i = list.firstIndex(where: { isSamePlace($0.url, old) }) { list[i] = shot }
+            else if !list.contains(where: { isSamePlace($0.url, shot.url) }) {
+                list.insert(shot, at: list.firstIndex { $0.date < shot.date } ?? list.endIndex)
+            }
+        }
+    }
+    /// Name of a folder for messages: "Work › Receipts".
+    private func title(_ dir: URL) -> String {
+        folders.first { isSamePlace($0.url, dir) }?.title
+            ?? [root, desktop].enumerated().compactMap { i, top in
+                // Not scanned yet, such as a folder that was just created
+                guard dir.path.hasPrefix(top.path + "/") else { return nil }
+                let names = dir.path.dropFirst(top.path.count + 1).split(separator: "/").map(String.init)
+                return Folder(url: dir, place: i == 0 ? .library : .desktop, path: names).title
+            }.first
+            ?? dir.lastPathComponent
+    }
+
+    /// Shows in the bar, in the list and to VoiceOver how a move or an undo is going.
+    private func handle(_ event: FileHistory.Event) {
+        switch event {
+        case .started: bar.show(.moving(nil))
+        case .progress(let fraction): bar.showProgress(fraction)
+        case .finished(let action, let isUndo, let old, .success(let url), _):
+            let shot = Shot(url: url, date: action.date)
+            relocate(old, to: shot)
+            // Highlight what came back, unless it is hidden by the folder or search, or an open menu needs the selection
+            if isUndo, !menuOpen, movePrompt == nil, let i = visible.firstIndex(where: { isSamePlace($0.url, shot.url) }) { selected = i }
+            let text = isUndo ? undoneText(action, url)
+                : "\(url.lastPathComponent) successfully moved to \(title(url.deletingLastPathComponent()))"
+            bar.show(.done(text, undo: isUndo ? nil : action))
+            announce?(isUndo ? text : text + ". Press Command Z to undo.")
+            reload()
+        case .finished(let action, let isUndo, let old, .failure(let error), let more):
+            var text = error.localizedDescription
+            switch error {
+            case MoveError.gone where isUndo && action.kind == .trash: text = "Can't undo: \(action.from.lastPathComponent) is no longer in the Trash."
+            case MoveError.gone: text = "Can't \(isUndo ? "undo" : "move"): \(old.lastPathComponent) was moved or deleted outside 1Shot."
+            case MoveError.cancelled: text = "Cancelled: \(old.lastPathComponent) was not moved."
+            default: if isUndo { text = "Can't undo: " + text }
+            }
+            bar.show(.failed(text))
+            if more { actionError = text }      // the next move is about to take over the bar
+            announce?(text)
+            reload()
+        }
+    }
+    private func undoneText(_ action: FileAction, _ url: URL) -> String {
+        let name = url.lastPathComponent, dir = url.deletingLastPathComponent(), old = action.from.deletingLastPathComponent()
+        if !isSamePlace(url, old.appendingPathComponent(name)) { return "\(title(old)) no longer exists, so \(name) was put in \(title(dir))" }
+        switch action.kind {
+        case .move: return "\(name) moved back to \(title(dir))"
+        case .rename: return name == action.from.lastPathComponent ? "\(name) has its old name back"
+            : "\(action.from.lastPathComponent) is taken, so it is now called \(name)"
+        case .trash: return "\(name) restored to \(title(dir))"
+        }
+    }
+
     /// Changes the list while keeping the same screenshot selected. `selected` is a position, so it
     /// would otherwise point at a different screenshot whenever a row above it comes or goes.
     private func updateShots(_ change: (inout [Shot]) -> Void) {
@@ -302,10 +394,6 @@ final class Store: ObservableObject {
         let now = visible     // filter once
         if let before, let i = now.firstIndex(of: before) { selected = i }
         else { selected = min(selected, max(now.count - 1, 0)) }   // it was removed: select its neighbour
-    }
-    func move(_ url: URL, to dir: URL) {
-        guard url.deletingLastPathComponent().path != dir.path else { return }
-        attempt { try fm.moveItem(at: url, to: freeURL(dir, url.deletingPathExtension().lastPathComponent, url.pathExtension)) }
     }
     /// Opens the move prompt. On macOS 26 it takes the place of the actions menu.
     func askWhereToMove(_ url: URL) {
@@ -322,14 +410,7 @@ final class Store: ObservableObject {
         guard let url = movePrompt?.url else { return }
         movePrompt = nil
         switch row {
-        case .folder(let folder): move(url, to: folder.url)
-        case .create(let folder):
-            let dir = folder.url
-            attempt {
-                _ = try url.checkResourceIsReachable()      // don't create a folder for a file that is gone
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                try fm.moveItem(at: url, to: freeURL(dir, url.deletingPathExtension().lastPathComponent, url.pathExtension))
-            }
+        case .folder(let folder), .create(let folder): move(url, to: folder.url)
         }
     }
     func copy(_ url: URL) {
@@ -402,24 +483,27 @@ struct Launcher: View {
 
     /// macOS 13 to 15: everything on one ordinary window.
     private var classicLayout: some View {
-        HStack(spacing: LiquidGlass.gap) {
-            VStack(alignment: .leading, spacing: 8) {
-                searchField
-                folderBar
-                results
+        VStack(alignment: .leading, spacing: LiquidGlass.gap) {
+            moveBar
+            HStack(spacing: LiquidGlass.gap) {
+                VStack(alignment: .leading, spacing: 8) {
+                    searchField
+                    folderBar
+                    results
+                }
+                .modifier(PaneFrame(sizes: store.panes, pane: .list))
+                if store.previewOpen { preview }
             }
-            .modifier(PaneFrame(sizes: store.panes, pane: .list))
-            if store.previewOpen { preview }
-        }
-        .overlay { if store.movePrompt != nil { clickCatcher } }
-        .overlay(alignment: .topTrailing) {
-            if let prompt = store.movePrompt {
-                MovePromptView(prompt: prompt, choose: store.choose)
-                    .padding(8)
-                    .frame(width: MovePromptView.width)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(radius: 12, y: 4)
-                    .modifier(BesidePreview(sizes: store.panes, previewOpen: store.previewOpen))
+            .overlay { if store.movePrompt != nil { clickCatcher } }
+            .overlay(alignment: .topTrailing) {
+                if let prompt = store.movePrompt {
+                    MovePromptView(prompt: prompt, choose: store.choose)
+                        .padding(8)
+                        .frame(width: MovePromptView.width)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .shadow(radius: 12, y: 4)
+                        .modifier(BesidePreview(sizes: store.panes, previewOpen: store.previewOpen))
+                }
             }
         }
         .padding()
@@ -428,6 +512,25 @@ struct Launcher: View {
 
     /// macOS 26 and later: separate panes of glass floating over the desktop.
     private var glassLayout: some View {
+        VStack(alignment: .leading, spacing: LiquidGlass.gap) {
+            moveBar
+            glassPanes
+        }
+        .padding(LiquidGlass.margin)
+        .ignoresSafeArea()             // the hidden title bar would otherwise push everything down
+        .onChange(of: store.opened) { _ in typing = true }
+        // The selected screenshot can vanish while the menu is open (deleted, filtered out)
+        .onChange(of: store.current) { shot in if shot == nil { store.menuOpen = false } }
+    }
+
+    /// Room for it is made by AppDelegate.resizeForBar.
+    @ViewBuilder private var moveBar: some View {
+        if store.barOpen {
+            MoveBarView(bar: store.bar, undo: store.undo).modifier(AbovePanes(sizes: store.panes, previewOpen: store.previewOpen))
+        }
+    }
+
+    private var glassPanes: some View {
         GlassGroup {
             // Aligned at the top, because the panes can have different heights
             HStack(alignment: .top, spacing: LiquidGlass.gap) {
@@ -470,11 +573,6 @@ struct Launcher: View {
             // Stays above the list, where its button was, when the preview is attached on the right
             actionMenu.modifier(BesidePreview(sizes: store.panes, previewOpen: store.previewOpen))
         }
-        .padding(LiquidGlass.margin)
-        .ignoresSafeArea()             // the hidden title bar would otherwise push everything down
-        .onChange(of: store.opened) { _ in typing = true }
-        // The selected screenshot can vanish while the menu is open (deleted, filtered out)
-        .onChange(of: store.current) { shot in if shot == nil { store.menuOpen = false } }
     }
 
     /// While the menu or the move prompt is open, a click anywhere else only closes it.
@@ -543,6 +641,7 @@ struct Launcher: View {
                     ForEach(Array(shots.enumerated()), id: \.element.id) { i, shot in row(i, shot) }
                 }
                 .background(OverlayScrollBars())
+                .background(FileDragArea())     // dragging a row at once drags its file, not the window
             }
             .onChange(of: store.selected) { _ in
                 // A clicked row is already under the pointer. Scrolling a half-visible one into view
@@ -553,7 +652,7 @@ struct Launcher: View {
                 if let id = store.current?.id { proxy.scrollTo(id) }
             }
         }
-        Text("↑↓ select   ↩ open   ⌘↩ copy   ⌘Z undo trash   esc close").font(.caption).foregroundColor(.secondary)
+        Text("↑↓ select   ↩ open   ⌘↩ copy   ⌘Z undo   esc close").font(.caption).foregroundColor(.secondary)
             .fixedSize(horizontal: false, vertical: true)   // wraps in a narrow list instead of being cut off
     }
 
@@ -638,7 +737,7 @@ struct Launcher: View {
             done()
             if let n = ask("Rename screenshot", url.deletingPathExtension().lastPathComponent),
                n != url.deletingPathExtension().lastPathComponent {
-                store.attempt { try fm.moveItem(at: url, to: freeURL(url.deletingLastPathComponent(), n, url.pathExtension)) }
+                store.rename(url, to: n)
             }
         }
         Button("Move to…") { store.askWhereToMove(url) }     // no done(): the prompt replaces the menu
@@ -655,7 +754,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// How the panel was changed to fit the preview, so closing it can undo exactly that.
     /// `listWidth` is the list's width before and after, which only differ if it had to make room.
     /// `shift` leads back to the old position, and `corner` is the top left corner right after opening.
+    /// The corner doesn't count the green bar, which may come and go in the meantime.
     private var previewResize: (listWidth: (before: CGFloat, after: CGFloat), shift: CGVector, corner: CGPoint)?
+    /// How far the panel moved down because there was no room above it for the bar, and its top after that.
+    private var barShift: (distance: CGFloat, top: CGFloat)?
+    private var barSpace: CGFloat { store.barOpen ? PaneGeometry.barSpace : 0 }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         do { try fm.createDirectory(at: root, withIntermediateDirectories: true) }
@@ -663,9 +766,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // A floating, title-less panel that behaves like Spotlight
         // Not .resizable: the panes have their own resize handles (see PaneResizing.swift)
-        panel = NSPanel(contentRect: NSRect(origin: .zero, size: PaneGeometry.windowSize(store.panes.value, previewOpen: false)),
-                        styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
+        // It can be moved by dragging any part of it (see WindowDragging.swift)
+        let dragPanel = DragAnywherePanel(contentRect: NSRect(origin: .zero, size: PaneGeometry.windowSize(store.panes.value, previewOpen: false, barOpen: false)),
+                                          styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
+                                          backing: .buffered, defer: false)
+        dragPanel.rowsAreCovered = { [weak store] in store.map { $0.menuOpen || $0.movePrompt != nil } ?? false }
+        panel = dragPanel
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.level = .floating
@@ -687,6 +793,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         panel.contentView = content
         store.onPreviewToggle = { [weak self] open in self?.resizeForPreview(open) }
+        store.onBarToggle = { [weak self] open in self?.resizeForBar(open) }
+        store.bar.isPanelVisible = { [weak self] in self?.panel.isVisible == true }
+        store.announce = { [weak self] text in
+            guard let panel = self?.panel else { return }
+            NSAccessibility.post(element: panel, notification: .announcementRequested,
+                                 userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        }
         store.previewMovesPanel = { [weak self] in
             guard let self, let layout = self.previewLayout() else { return false }
             return layout.frame.minX != self.panel.frame.minX || layout.frame.maxY != self.panel.frame.maxY
@@ -710,8 +823,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Caps Lock is ignored; Shift-Cmd-Z (redo) is not ours.
             if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
                event.characters?.lowercased() == "z" {
-                if event.isARepeat { return nil }        // holding the keys restores only one
-                return s.undoTrash() ? nil : event       // nothing to undo: let the system handle it
+                if event.isARepeat { return nil }        // holding the keys undoes only one
+                return s.undo() ? nil : event       // nothing to undo: let the system handle it
             }
             switch Int(event.keyCode) {
             case kVK_DownArrow: s.selected = min(s.selected + 1, max(s.visible.count - 1, 0))
@@ -776,6 +889,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.previewOpen = false // before centering, as it changes the panel's width
         store.actionError = nil   // don't greet the user with an old failure
         store.reload()            // also picks up a changed save location
+        store.bar.panelOpened()
+        barShift = nil            // it is centered below
         fitListToScreen()         // the panel may have been enlarged on a bigger display
         panel.center()
         panel.makeKeyAndOrderFront(nil)
@@ -796,12 +911,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sizes.list.height = max(min(sizes.list.height, screen.height - insets.top - insets.bottom), smallest.height)
         guard sizes != store.panes.value else { return }
         store.panes.value = sizes
-        panel.setFrame(NSRect(origin: panel.frame.origin, size: PaneGeometry.windowSize(sizes, previewOpen: false)), display: true)
+        panel.setFrame(NSRect(origin: panel.frame.origin, size: PaneGeometry.windowSize(sizes, previewOpen: false, barOpen: store.barOpen)), display: true)
     }
     /// Sizes and window frame for opening the preview next to the list.
     private func previewLayout() -> (sizes: PaneSizes.Value, frame: NSRect)? {
         guard let (left, right) = screenEdges(), let screen = (panel.screen ?? NSScreen.main)?.visibleFrame else { return nil }
-        let panes = store.panes, insets = PaneGeometry.insets
+        let panes = store.panes, insets = PaneGeometry.insets, above = PaneGeometry.topInset(barOpen: store.barOpen)
         var sizes = panes.value, frame = panel.frame, top = frame.maxY
         if let width = panes.preferredPreviewWidth {
             // A width the user chose is kept, even if the panel has to move left for it. Only the screen limits it.
@@ -815,14 +930,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sizes.preview.height = sizes.list.height
         // As tall as the user last made it; the panel moves up if that doesn't fit below its top
         if LiquidGlass.isSupported, let height = panes.preferredPreviewHeight {
-            sizes.preview.height = max(min(height, screen.height - insets.top), PaneGeometry.minSize(.preview).height).rounded(.down)
-            let needed = screen.minY + insets.top + sizes.preview.height
+            sizes.preview.height = max(min(height, screen.height - above), PaneGeometry.minSize(.preview).height).rounded(.down)
+            let needed = screen.minY + above + sizes.preview.height
             if needed > top { top = min(needed.rounded(.up), max(screen.maxY, top)) }
         }
         // If it doesn't fit, move left; on a very small screen the list gives up some width
-        let excess = PaneGeometry.windowSize(sizes, previewOpen: true).width - (right - left)
+        let excess = PaneGeometry.windowSize(sizes, previewOpen: true, barOpen: store.barOpen).width - (right - left)
         if excess > 0 { sizes.list.width = max(sizes.list.width - excess, PaneGeometry.minSize(.list).width).rounded(.down) }
-        frame.size = PaneGeometry.windowSize(sizes, previewOpen: true)
+        frame.size = PaneGeometry.windowSize(sizes, previewOpen: true, barOpen: store.barOpen)
         if frame.maxX > right { frame.origin.x = max(right - frame.width, left) }
         frame.origin.y = top - frame.height      // the height follows the tallest pane
         return (sizes, frame)
@@ -834,7 +949,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let (sizes, frame) = previewLayout() else { return }
             previewResize = ((panes.value.list.width, sizes.list.width),
                              CGVector(dx: old.minX - frame.minX, dy: old.maxY - frame.maxY),
-                             CGPoint(x: frame.minX, y: frame.maxY))
+                             CGPoint(x: frame.minX, y: frame.maxY - barSpace))
             panes.value = sizes
             panel.setFrame(frame, display: true)
             updatePreviewPixels()
@@ -842,9 +957,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var sizes = panes.value, frame = old, top = old.maxY
             // Give the list back what it gave up, unless the user has resized it since
             if let change = previewResize, sizes.list.width == change.listWidth.after { sizes.list.width = change.listWidth.before }
-            frame.size = PaneGeometry.windowSize(sizes, previewOpen: false)
+            frame.size = PaneGeometry.windowSize(sizes, previewOpen: false, barOpen: store.barOpen)
             // Move back only if the user hasn't moved the window in the meantime
-            if let change = previewResize, old.minX == change.corner.x, top == change.corner.y {
+            if let change = previewResize, old.minX == change.corner.x, top - barSpace == change.corner.y {
                 frame.origin.x += change.shift.dx
                 top += change.shift.dy
                 // The list may have been widened since, and must not end up beyond the screen edge
@@ -855,6 +970,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panes.value = sizes
             panel.setFrame(frame, display: true)
         }
+    }
+    /// Makes room for the bar above the panes, or takes it away again. The panes stay where they are, unless the
+    /// panel is so close to the top of the screen that the bar doesn't fit there.
+    private func resizeForBar(_ open: Bool) {
+        var frame = panel.frame
+        let oldTop = frame.maxY
+        frame.size = PaneGeometry.windowSize(store.panes.value, previewOpen: store.previewOpen, barOpen: open)
+        if open {
+            let highest = max((panel.screen ?? NSScreen.main)?.visibleFrame.maxY ?? .infinity, oldTop)
+            let excess = max(frame.maxY - highest, 0)
+            frame.origin.y -= excess
+            barShift = excess > 0 ? (excess, frame.maxY) : nil
+            previewResize?.corner.y -= excess
+        } else if let shift = barShift {
+            barShift = nil
+            if oldTop == shift.top {        // not if the user has moved the panel since
+                frame.origin.y += shift.distance
+                previewResize?.corner.y += shift.distance
+            }
+        }
+        panel.setFrame(frame, display: true)
+    }
+    /// Quitting waits until a copy to another disk has been stopped and cleaned up.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        store.stopMoving { sender.reply(toApplicationShouldTerminate: true) } ? .terminateLater : .terminateNow
     }
     /// Called after the user resized a pane. Remembers the preview's size for the next time it opens,
     /// and saves the sizes for the next time the app starts.
