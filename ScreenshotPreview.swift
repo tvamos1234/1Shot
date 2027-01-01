@@ -4,11 +4,13 @@
 // - It is part of the same window. AppDelegate widens the panel to make room (see resizeForPreview),
 //   so no second window is ever created.
 // - It always shows the selected screenshot, so clicks, the arrow keys, search and trash all update it.
+// - The trackpad zooms and moves the image (see ZoomableImage.swift). Each screenshot starts out fitting the pane.
 //
 // What keeps it fast
 // - Images are decoded off the main thread and scaled down while decoding, so even a 6K screenshot
 //   never has to be held in memory at full size.
 // - While the sharp image loads, the small thumbnail from the list stands in for it.
+// - Zooming in loads a sharper image, but only when the gesture has ended and the file has more detail to show.
 // - Moving on to another screenshot cancels the load of the previous one.
 import AppKit
 import ImageIO
@@ -97,6 +99,13 @@ struct ScreenshotPreview: View {
         let message: String?
     }
     @State private var loaded: Loaded?
+    /// How far the image is zoomed in. Like `loaded`, it remembers its screenshot, so that the next one isn't
+    /// decoded at the zoom of the previous one.
+    private struct Zoom {
+        let id: String
+        let scale: CGFloat
+    }
+    @State private var zoom: Zoom?
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
@@ -117,21 +126,27 @@ struct ScreenshotPreview: View {
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         // Restarts for each screenshot and is cancelled when the pane closes. Also restarts when the pane
-        // has outgrown the image; the current one stays visible until the sharper one is ready.
+        // has outgrown the image or the user zoomed in; the current one stays visible until the sharper one is ready.
         .task(id: LoadID(shot: shot?.id, resolution: resolution)) { await load() }
     }
     private struct LoadID: Equatable { let shot: String?; let resolution: Int }
-    private var resolution: Int { PreviewLoader.resolution(for: pixels) }
+    private var resolution: Int {
+        // Zooming needs more pixels, but never more than the file has (an image's size is that of its file)
+        guard let shot, let zoom, zoom.id == shot.id, let size = loaded?.id == shot.id ? loaded?.image?.size : nil else {
+            return PreviewLoader.resolution(for: pixels)
+        }
+        return PreviewLoader.resolution(for: max(pixels, min(pixels * zoom.scale, max(size.width, size.height))))
+    }
 
     @ViewBuilder private var content: some View {
         if let shot {
             let result = loaded?.id == shot.id ? loaded : nil
             if let image = result?.image {
-                Image(nsImage: image).resizable().scaledToFit()
-                    // Small screenshots stay at their real size instead of being blown up and blurry
-                    .frame(maxWidth: image.size.width / displayScale, maxHeight: image.size.height / displayScale)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .accessibilityLabel("Preview of \(shot.url.lastPathComponent)")
+                // Fits the image in the pane, but leaves small screenshots at their real size
+                ZoomableImage(image: image, displayScale: displayScale, label: "Preview of \(shot.url.lastPathComponent)") {
+                    zoom = Zoom(id: shot.id, scale: $0)
+                }
+                .id(shot.id)     // a new view for each screenshot, so it starts out fitting the pane
             } else if let message = result?.message {
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.title)

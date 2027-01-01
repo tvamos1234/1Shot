@@ -42,9 +42,59 @@ final class DragAnywherePanel: NSPanel {
         case .leftMouseDown: pressed(event)
         case .leftMouseDragged: dragged(event)
         case .leftMouseUp: released(event)
+        case .scrollWheel:
+            // The pointer may have been on the image already, for example when the arrow keys brought up this one.
+            // Resting two fingers on the trackpad counts as a scroll that may begin, and comes just before a pinch.
+            if event.phase == .mayBegin || event.phase == .began, isOnZoomableImage(event) { activateForGestures() }
+            super.sendEvent(event)
         default: super.sendEvent(event)
         }
     }
+
+    // MARK: Receiving pinches
+
+    /// The app that was active before `activateForGestures`. It becomes active again when the panel hides.
+    private var previousApp: NSRunningApplication?
+    private var resignObserver: NSObjectProtocol?
+
+    /// macOS only sends pinches to the active app. This panel normally gets the keyboard without making 1Shot
+    /// active, so the preview calls this when the pointer is on the image.
+    func activateForGestures() {
+        // Without the keyboard, the user is busy in another app and merely passes over the panel
+        guard isVisible, isKeyWindow else { return }
+        // Not NSApp.isActive: that can also be true when only this panel has the keyboard
+        guard let front = NSWorkspace.shared.frontmostApplication, front != .current else { return }
+        previousApp = front
+        if resignObserver == nil {
+            // The user switched to another app, so there is nothing to go back to anymore
+            resignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
+                                                                    object: nil, queue: .main) { [weak self] _ in self?.previousApp = nil }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    private func isOnZoomableImage(_ event: NSEvent) -> Bool {
+        var view = contentView?.superview?.hitTest(event.locationInWindow)
+        while let current = view {
+            if current is ZoomScrollView { return true }
+            view = current.superview
+        }
+        return false
+    }
+    /// Call before hiding the panel in favour of an app that is just being opened, so that stays in front.
+    func stayAwayFromPreviousApp() { previousApp = nil }
+
+    /// Hiding the panel has to lead back to the app the user came from, for example to paste what was copied.
+    override func orderOut(_ sender: Any?) {
+        super.orderOut(sender)
+        guard let app = previousApp else { return }
+        previousApp = nil
+        guard !app.isTerminated else { return }
+        // Since macOS 14, an app can only take over if the active one allows it
+        if #available(macOS 14.0, *) { NSApp.yieldActivation(to: app); app.activate() }
+        else { app.activate(options: .activateIgnoringOtherApps) }
+    }
+
+    // MARK: Dragging
 
     private func pressed(_ event: NSEvent) {
         // Also recovers from a release that never arrived
