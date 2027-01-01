@@ -14,6 +14,16 @@ struct Shot: Identifiable, Equatable {
     /// Key of this screenshot's thumbnail in `cache`. The preview uses it too, while it loads.
     var thumbnailKey: NSString { "\(id)|\(date.timeIntervalSince1970)" as NSString }
 }
+/// A folder in the library, at any depth.
+struct Folder: Identifiable, Equatable {
+    let url: URL
+    let path: [String]   // names from the library down, e.g. ["Work", "2026", "Receipts"]
+    var id: String { url.path }
+    var name: String { path.last ?? "" }
+    /// Full path for display, so that folders with the same name can be told apart.
+    /// Only the library itself has an empty path.
+    var title: String { path.isEmpty ? "Library" : path.joined(separator: " › ") }
+}
 /// Remembers one trashed screenshot, so Cmd-Z can put it back.
 struct TrashedShot {
     let shot: Shot       // where it was, and its date (which decides its place in the list)
@@ -30,6 +40,11 @@ func captureFolder() -> URL {
 func isScreenshot(_ url: URL) -> Bool {
     getxattr(url.path, "com.apple.metadata:kMDItemIsScreenCapture", nil, 0, 0, 0) >= 0
 }
+/// The one true path of an existing file or folder, without symbolic links and in its actual upper and lower case.
+func canonicalPath(_ url: URL) -> String? {
+    // A fresh URL, because URLs cache their values
+    try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.canonicalPathKey]).canonicalPath
+}
 /// Never overwrite a file: adds " 2", " 3"... if the name is taken.
 func freeURL(_ dir: URL, _ name: String, _ ext: String) -> URL {
     var url = dir.appendingPathComponent(name).appendingPathExtension(ext)
@@ -43,7 +58,7 @@ func freeURL(_ dir: URL, _ name: String, _ ext: String) -> URL {
 /// Collects screenshots. It reacts to folder changes, so it uses no timers while idle.
 final class Store: ObservableObject {
     @Published var shots: [Shot] = []
-    @Published var folders: [URL] = []
+    @Published var folders: [Folder] = []   // all levels; a folder is directly followed by its subfolders
     @Published var folder: URL?          // nil means "All"
     @Published var search = ""
     @Published var selected = 0
@@ -52,6 +67,7 @@ final class Store: ObservableObject {
     @Published var actionError: String?
     @Published var opened = 0            // bumps each time the panel opens
     @Published var menuOpen = false      // the glass actions menu
+    @Published var movePrompt: MovePrompt?   // open while the user types where a screenshot should go
     /// Whether the preview pane is attached to the panel. It shows `current`, so it needs no URL of its own.
     @Published var previewOpen = false {
         didSet { if previewOpen != oldValue { onPreviewToggle?(previewOpen) } }
@@ -74,12 +90,15 @@ final class Store: ObservableObject {
         }
     }
     private let queue = DispatchQueue(label: "1shot.scan", qos: .utility)
-    private var watchers: [String: DispatchSourceFileSystemObject] = [:]
+    private var libraryWatcher: FSEventStreamRef?
+    private var captureWatcher: (path: String, source: DispatchSourceFileSystemObject)?
     private var pending: DispatchWorkItem?
     private var trashed: [TrashedShot] = []   // newest last; each Cmd-Z restores one
     var visible: [Shot] {
-        shots.filter {
-            (folder == nil || $0.url.deletingLastPathComponent().path == folder!.path) &&
+        // A folder also shows what is in its subfolders. The slash keeps "Work" from matching "Work 2".
+        let inside = folder.map { $0.path + "/" }
+        return shots.filter {
+            (inside == nil || $0.url.path.hasPrefix(inside!)) &&
             (search.isEmpty || $0.url.lastPathComponent.localizedCaseInsensitiveContains(search))
         }
     }
@@ -88,54 +107,100 @@ final class Store: ObservableObject {
     func reload() {
         let capture = captureFolder()
         queue.async {
-            var found: [Shot] = [], dirs: [URL] = [], problem: String?
-            func scan(_ dir: URL, onlyTagged: Bool) {
+            var found: [Shot] = [], dirs: [Folder] = [], problem: String?
+            let keys: Set<URLResourceKey> = [.creationDateKey, .isDirectoryKey, .isPackageKey]
+            /// `path` holds the folder names from the library down to `dir`. It is nil for the capture
+            /// folder, where only tagged screenshots count and subfolders are left alone.
+            func scan(_ dir: URL, path: [String]?) {
                 do {
-                    let items = try fm.contentsOfDirectory(at: dir,
-                        includingPropertiesForKeys: [.creationDateKey, .isDirectoryKey], options: .skipsHiddenFiles)
+                    let items = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
                     for url in items {
-                        let v = try? url.resourceValues(forKeys: [.creationDateKey, .isDirectoryKey])
+                        let v = try? url.resourceValues(forKeys: keys)
+                        // A symbolic link doesn't count as a directory, so links can't lead us round in circles
                         if v?.isDirectory == true {
-                            // One level of folders, only inside our library
-                            if dir.path == root.path { dirs.append(url); scan(url, onlyTagged: false) }
+                            // Packages look like single files in Finder, so they aren't folders here either
+                            guard let path, v?.isPackage != true else { continue }
+                            let folder = Folder(url: url, path: path + [url.lastPathComponent])
+                            dirs.append(folder)
+                            scan(url, path: folder.path)
                         } else if imageTypes.contains(url.pathExtension.lowercased()),
-                                  !onlyTagged || isScreenshot(url) {
+                                  path != nil || isScreenshot(url) {
                             found.append(Shot(url: url, date: v?.creationDate ?? .distantPast))
                         }
                     }
                 } catch {
+                    // A subfolder that was deleted during the scan is not a problem
+                    if let path, !path.isEmpty, !fm.fileExists(atPath: dir.path) { return }
                     problem = "Can't read \(dir.lastPathComponent). Check System Settings > Privacy & Security > Files and Folders."
                 }
             }
-            scan(root, onlyTagged: false)
-            if capture.standardizedFileURL.path != root.path { scan(capture, onlyTagged: true) }
+            scan(root, path: [])
+            // The capture folder may be part of the library. Scanning it again would list its screenshots twice.
+            let capturePath = canonicalPath(capture)
+            let captureInLibrary = capturePath != nil && ([root] + dirs.map(\.url)).contains { canonicalPath($0) == capturePath }
+            if !captureInLibrary { scan(capture, path: nil) }
+            dirs.sort { a, b in
+                // Level by level, so that subfolders directly follow their parent
+                a.path.lexicographicallyPrecedes(b.path) { $0.localizedStandardCompare($1) == .orderedAscending }
+            }
             DispatchQueue.main.async {
                 let sorted = found.sorted { $0.date > $1.date }
                 // A new screenshot moves every row down. Keep the one being previewed selected, or the
                 // preview would switch to another image by itself.
                 if self.previewOpen { self.updateShots { $0 = sorted } } else { self.shots = sorted }
-                self.folders = dirs.sorted { $0.lastPathComponent < $1.lastPathComponent }
-                if let f = self.folder, !dirs.contains(where: { $0.path == f.path }) { self.folder = nil }
+                self.folders = dirs
+                self.movePrompt?.refresh(dirs)
+                if let f = self.folder, !dirs.contains(where: { $0.id == f.path }) { self.folder = nil }
                 self.error = problem
-                self.watch(Set([root.path, capture.path] + dirs.map(\.path)))
+                // Its screenshot was moved or deleted outside the app
+                if let prompt = self.movePrompt, !found.contains(where: { $0.url.path == prompt.url.path }) {
+                    self.movePrompt = nil
+                    self.actionError = "Can't move \(prompt.url.lastPathComponent): it was moved or deleted."
+                }
+                self.watchLibrary()
+                self.watchCapture(captureInLibrary ? nil : capture.path)
             }
         }
     }
-    /// One kernel-level watcher per folder; macOS wakes us only when contents change.
-    private func watch(_ paths: Set<String>) {
-        for (path, source) in watchers where !paths.contains(path) {
-            source.cancel(); watchers[path] = nil
+    /// One system-wide event stream covers the library at every depth, however many folders it has.
+    /// macOS wakes us only when something changes.
+    private func watchLibrary() {
+        guard libraryWatcher == nil else { return }
+        // The stream holds a plain pointer to this object. Safe, because the Store lives as long as the app.
+        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                           retain: nil, release: nil, copyDescription: nil)
+        let changed: FSEventStreamCallback = { _, info, _, _, _, _ in
+            guard let info else { return }
+            Unmanaged<Store>.fromOpaque(info).takeUnretainedValue().scheduleReload()
         }
-        for path in paths where watchers[path] == nil {
-            let fd = open(path, O_EVTONLY)
-            if fd < 0 { continue }
-            let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
-            source.setEventHandler { [weak self] in self?.scheduleReload() }
-            source.setCancelHandler { close(fd) }
-            source.resume()
-            watchers[path] = source
+        // Events carry real paths, so a library behind a symbolic link must be watched at its real location
+        guard let stream = FSEventStreamCreate(nil, changed, &context, [canonicalPath(root) ?? root.path] as CFArray,
+                                               FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.1,
+                                               FSEventStreamCreateFlags(kFSEventStreamCreateFlagNoDefer)) else { return }
+        FSEventStreamSetDispatchQueue(stream, .main)
+        guard FSEventStreamStart(stream) else {      // tried again at the next rescan
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            return
         }
+        libraryWatcher = stream
+        scheduleReload()     // catches changes made between the first scan and the start of the stream
+    }
+    /// Watches the capture folder if it lies outside the library (nil if not). Only the folder itself:
+    /// an event stream would also report everything that happens in the subfolders of, say, the Desktop.
+    private func watchCapture(_ path: String?) {
+        guard path != captureWatcher?.path else { return }
+        captureWatcher?.source.cancel()
+        captureWatcher = nil
+        guard let path else { return }
+        let fd = open(path, O_EVTONLY)
+        if fd < 0 { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
+        source.setEventHandler { [weak self] in self?.scheduleReload() }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        captureWatcher = (path, source)
     }
     /// Debounce: a burst of file events causes a single rescan.
     private func scheduleReload() {
@@ -206,6 +271,31 @@ final class Store: ObservableObject {
         guard url.deletingLastPathComponent().path != dir.path else { return }
         attempt { try fm.moveItem(at: url, to: freeURL(dir, url.deletingPathExtension().lastPathComponent, url.pathExtension)) }
     }
+    /// Opens the move prompt. On macOS 26 it takes the place of the actions menu.
+    func askWhereToMove(_ url: URL) {
+        movePrompt = MovePrompt(url: url, fromMenu: menuOpen, folders: folders)
+        menuOpen = false
+    }
+    /// Esc: back to where the prompt was opened from.
+    func leaveMovePrompt() {
+        if movePrompt?.fromMenu == true, current?.url == movePrompt?.url { menuOpen = true }
+        movePrompt = nil
+    }
+    /// Carries out a row of the move prompt.
+    func choose(_ row: MovePrompt.Row) {
+        guard let url = movePrompt?.url else { return }
+        movePrompt = nil
+        switch row {
+        case .folder(let folder): move(url, to: folder.url)
+        case .create(let path):
+            let dir = path.reduce(root) { $0.appendingPathComponent($1) }
+            attempt {
+                _ = try url.checkResourceIsReachable()      // don't create a folder for a file that is gone
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                try fm.moveItem(at: url, to: freeURL(dir, url.deletingPathExtension().lastPathComponent, url.pathExtension))
+            }
+        }
+    }
     func copy(_ url: URL) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.writeObjects([url as NSURL])
@@ -267,7 +357,11 @@ struct Launcher: View {
     @State private var clickedID: String?
 
     var body: some View {
-        if LiquidGlass.isSupported { glassLayout } else { classicLayout }
+        Group {
+            if LiquidGlass.isSupported { glassLayout } else { classicLayout }
+        }
+        // The prompt's text field had the keyboard; give it back to the search field
+        .onChange(of: store.movePrompt == nil) { closed in if closed { typing = true } }
     }
 
     /// macOS 13 to 15: everything on one ordinary window.
@@ -280,6 +374,17 @@ struct Launcher: View {
             }
             .modifier(PaneFrame(sizes: store.panes, pane: .list))
             if store.previewOpen { preview }
+        }
+        .overlay { if store.movePrompt != nil { clickCatcher } }
+        .overlay(alignment: .topTrailing) {
+            if let prompt = store.movePrompt {
+                MovePromptView(prompt: prompt, choose: store.choose)
+                    .padding(8)
+                    .frame(width: MovePromptView.width)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .shadow(radius: 12, y: 4)
+                    .modifier(BesidePreview(sizes: store.panes, previewOpen: store.previewOpen))
+            }
         }
         .padding()
         .onChange(of: store.opened) { _ in typing = true }
@@ -324,12 +429,7 @@ struct Launcher: View {
                 .padding(.top, LiquidGlass.controlSize + LiquidGlass.gap)
                 .modifier(PaneFrame(sizes: store.panes, pane: .list))
         }
-        // While the menu is open, a click anywhere else only closes it
-        .overlay {
-            if store.menuOpen {
-                Color.clear.contentShape(Rectangle()).onTapGesture { store.menuOpen = false }
-            }
-        }
+        .overlay { if store.menuOpen || store.movePrompt != nil { clickCatcher } }
         .overlay(alignment: .topTrailing) {
             // Stays above the list, where its button was, when the preview is attached on the right
             actionMenu.modifier(BesidePreview(sizes: store.panes, previewOpen: store.previewOpen))
@@ -341,10 +441,19 @@ struct Launcher: View {
         .onChange(of: store.current) { shot in if shot == nil { store.menuOpen = false } }
     }
 
+    /// While the menu or the move prompt is open, a click anywhere else only closes it.
+    private var clickCatcher: some View {
+        Color.clear.contentShape(Rectangle()).onTapGesture { store.menuOpen = false; store.movePrompt = nil }
+    }
+
     @ViewBuilder private var actionMenu: some View {
         if #available(macOS 26.0, *) {
-            GlassActionMenu(isOpen: $store.menuOpen, isEnabled: store.current != nil) {
-                if let shot = store.current { shotActions(shot.url) { store.menuOpen = false } }
+            // The move prompt is the same piece of glass with other contents
+            let isOpen = Binding(get: { store.menuOpen || store.movePrompt != nil }, set: { store.menuOpen = $0 })
+            GlassActionMenu(isOpen: isOpen, isEnabled: store.current != nil,
+                            width: store.movePrompt == nil ? 210 : MovePromptView.width) {
+                if let prompt = store.movePrompt { MovePromptView(prompt: prompt, choose: store.choose) }
+                else if let shot = store.current { shotActions(shot.url) { store.menuOpen = false } }
             }
         }
     }
@@ -371,7 +480,8 @@ struct Launcher: View {
             ScrollView(.horizontal) {
                 HStack {
                     chip("All", nil)
-                    ForEach(store.folders, id: \.self) { chip($0.lastPathComponent, $0) }
+                    // Top level only, or the bar would become endless. Each one also shows its subfolders' screenshots.
+                    ForEach(store.folders.filter { $0.path.count == 1 }) { chip($0.name, $0.url) }
                     Button("+ Folder") {
                         if let n = ask("New folder name", "") {
                             store.attempt { try fm.createDirectory(at: root.appendingPathComponent(n), withIntermediateDirectories: false) }
@@ -495,10 +605,7 @@ struct Launcher: View {
                 store.attempt { try fm.moveItem(at: url, to: freeURL(url.deletingLastPathComponent(), n, url.pathExtension)) }
             }
         }
-        Menu("Move to") {
-            Button("Library") { done(); store.move(url, to: root) }
-            ForEach(store.folders, id: \.self) { f in Button(f.lastPathComponent) { done(); store.move(url, to: f) } }
-        }
+        Button("Move to…") { store.askWhereToMove(url) }     // no done(): the prompt replaces the menu
         Button("Show in Finder") { done(); NSWorkspace.shared.activateFileViewerSelecting([url]) }
         Button("Move to Trash") { done(); store.trash(url) }
     }
@@ -562,6 +669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.panel else { return event }
             let s = self.store
+            if let prompt = s.movePrompt { return self.handleKey(event, in: prompt) }
             // Cmd-Z, compared by character because Z sits elsewhere on some keyboard layouts.
             // Caps Lock is ignored; Shift-Cmd-Z (redo) is not ours.
             if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
@@ -577,7 +685,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 else if s.previewOpen { s.previewOpen = false }       // then the preview
                 else { self.panel.orderOut(nil) }
             case kVK_Return:
-                guard let url = s.current?.url else { return nil }
+                // Return held down in the move prompt must not go on to open a screenshot
+                guard !event.isARepeat, let url = s.current?.url else { return nil }
                 if event.modifierFlags.contains(.command) { s.copy(url) } else { NSWorkspace.shared.open(url) }
                 self.panel.orderOut(nil)
             default: return event
@@ -599,11 +708,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.reload()
     }
 
+    /// Keys while the move prompt is open. Returns the event if the text field should get it.
+    private func handleKey(_ event: NSEvent, in prompt: MovePrompt) -> NSEvent? {
+        let editor = panel.firstResponder as? NSTextView
+        // Input methods, such as for Japanese, use these same keys to pick characters
+        if editor?.hasMarkedText() == true { return event }
+        // Undoes typing here, not a file operation. The app has no Edit menu that would do this.
+        if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+           event.characters?.lowercased() == "z" {
+            if let undo = editor?.undoManager, undo.canUndo { undo.undo() }
+            return nil
+        }
+        switch Int(event.keyCode) {
+        case kVK_DownArrow: prompt.moveSelection(1)
+        case kVK_UpArrow: prompt.moveSelection(-1)
+        case kVK_Escape: store.leaveMovePrompt()
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            if event.isARepeat { break }
+            if let row = prompt.selectedRow { store.choose(row) } else { NSSound.beep() }
+        case kVK_Tab: break      // would move the keyboard to a control behind the prompt
+        default: return event
+        }
+        return nil
+    }
     @objc func toggle() {
         if panel.isVisible { panel.orderOut(nil); return }
         store.search = ""
         store.selected = 0
         store.menuOpen = false
+        store.movePrompt = nil
         store.previewOpen = false // before centering, as it changes the panel's width
         store.actionError = nil   // don't greet the user with an old failure
         store.reload()            // also picks up a changed save location
