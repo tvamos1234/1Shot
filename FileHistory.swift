@@ -211,13 +211,15 @@ final class FileHistory {
         (waiting + [running].compactMap { $0 }).contains { isSamePlace($0.action.file.url, url) }
     }
 
-    /// Remembers something that has already been done.
-    func record(_ kind: FileAction.Kind, from: URL, to: URL, date: Date) {
+    /// Remembers something that has already been done. Returns it for the Undo button in the bar.
+    func record(_ kind: FileAction.Kind, from: URL, to: URL, date: Date) -> FileAction {
         // The tracked file is still registered at its old place
         let file = actions.last { isSamePlace($0.file.url, from) && $0.file.isProbably(at: to) }?.file ?? TrackedFile(url: to)
         file.url = to
         file.mark = FileMark.of(to)
-        actions.append(FileAction(kind, file, from: from, date: date, state: .done))
+        let action = FileAction(kind, file, from: from, date: date, state: .done)
+        actions.append(action)
+        return action
     }
 
     /// Moves a file into a folder, which is created if necessary.

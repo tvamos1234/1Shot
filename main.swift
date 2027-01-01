@@ -266,8 +266,18 @@ final class Store: ObservableObject {
     /// Runs a file operation and shows any failure instead of ignoring it.
     func attempt(_ action: () throws -> Void) {
         actionError = nil
-        do { try action() } catch { actionError = error.localizedDescription }
+        do { try action() } catch { showFailure(error.localizedDescription) }
         reload()
+    }
+    /// Shows in the bar that something worked, and tells VoiceOver. `action` is what its Undo button undoes.
+    private func showSuccess(_ text: String, undo action: FileAction? = nil) {
+        bar.showResult(text, undo: action)
+        announce?(action == nil ? text : text + ". Press Command Z to undo.")
+    }
+    /// Shows in the bar that something failed. While a move is using the bar, the message goes above the list.
+    private func showFailure(_ text: String) {
+        if bar.isMoving { actionError = text } else { bar.show(.failed(text)) }
+        announce?(text)
     }
     /// Moves a screenshot to the Trash and remembers it for undo.
     func trash(_ url: URL) {
@@ -276,9 +286,9 @@ final class Store: ObservableObject {
         attempt {
             var result: NSURL?
             try fm.trashItem(at: url, resultingItemURL: &result)
-            bar.dismiss()
             // Without the new location it can't be restored from here, only from the Trash itself
-            if let trashURL = result as URL? { history.record(.trash, from: url, to: trashURL, date: shot.date) }
+            let action = (result as URL?).map { history.record(.trash, from: url, to: $0, date: shot.date) }
+            showSuccess("\(url.lastPathComponent) successfully moved to the Trash", undo: action)
             // Update the list now rather than waiting for the rescan
             updateShots { $0.removeAll { $0.id == shot.id } }
         }
@@ -288,15 +298,28 @@ final class Store: ObservableObject {
         attempt {
             let target = freeURL(url.deletingLastPathComponent(), name, url.pathExtension, for: url)
             try fm.moveItem(at: url, to: target)
-            bar.dismiss()
             let date = date(of: url)
-            history.record(.rename, from: url, to: target, date: date)
+            let action = history.record(.rename, from: url, to: target, date: date)
+            // The new name can differ from what was typed, if that was taken
+            showSuccess("\(url.lastPathComponent) successfully renamed to \(target.lastPathComponent)", undo: action)
             relocate(url, to: Shot(url: target, date: date))
+        }
+    }
+    /// Creates a folder at the top level of the library.
+    func createFolder(_ name: String) {
+        attempt {
+            try fm.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: false)
+            showSuccess("Folder \(name) successfully created")
         }
     }
     /// Moves a screenshot, showing progress and result in the bar. The folder is created if necessary.
     func move(_ url: URL, to dir: URL) {
-        guard !isSamePlace(url, dir.appendingPathComponent(url.lastPathComponent)), !refusesBusy(url) else { return }
+        guard !refusesBusy(url) else { return }
+        if isSamePlace(url, dir.appendingPathComponent(url.lastPathComponent)) {
+            actionError = nil
+            showSuccess("\(url.lastPathComponent) is already in \(title(dir))")
+            return
+        }
         actionError = nil
         history.move(url, to: dir, date: date(of: url))
     }
@@ -413,9 +436,37 @@ final class Store: ObservableObject {
         case .folder(let folder), .create(let folder): move(url, to: folder.url)
         }
     }
-    func copy(_ url: URL) {
+    /// Copies the file, for pasting in other apps. Returns false if that failed, which is then shown.
+    @discardableResult func copy(_ url: URL) -> Bool {
+        actionError = nil
+        // Checked first, so that a failure leaves what was on the clipboard alone
+        guard fm.fileExists(atPath: url.path) else {
+            showFailure("Can't copy \(url.lastPathComponent): it was moved or deleted.")
+            return false
+        }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects([url as NSURL])
+        guard NSPasteboard.general.writeObjects([url as NSURL]) else {
+            showFailure("\(url.lastPathComponent) couldn't be copied.")
+            return false
+        }
+        showSuccess("\(url.lastPathComponent) successfully copied")
+        return true
+    }
+    /// Opens a screenshot in its usual app. That app appearing is the feedback, so only a failure is shown.
+    @discardableResult func openFile(_ url: URL) -> Bool {
+        actionError = nil
+        if NSWorkspace.shared.open(url) { return true }
+        showFailure("\(url.lastPathComponent) couldn't be opened.")
+        return false
+    }
+    /// Selects a screenshot in Finder. As with opening, only a failure is shown.
+    func showInFinder(_ url: URL) {
+        actionError = nil
+        guard fm.fileExists(atPath: url.path) else {
+            showFailure("Can't show \(url.lastPathComponent): it was moved or deleted.")
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 }
 
@@ -618,7 +669,7 @@ struct Launcher: View {
                     ForEach(store.folders.filter { $0.place == .library && $0.path.count == 1 }) { chip($0.name, $0.url) }
                     Button("+ Folder") {
                         if let n = ask("New folder name", "") {
-                            store.attempt { try fm.createDirectory(at: root.appendingPathComponent(n), withIntermediateDirectories: false) }
+                            store.createFolder(n)
                         }
                     }
                     .folderChip(selected: false)
@@ -689,7 +740,7 @@ struct Launcher: View {
         // to pass. Recognised simultaneously, the first click selects at once and a second one opens.
         // (Not .simultaneousGesture, which would also select the row when its trash button is clicked.)
         .gesture(
-            TapGesture(count: 2).onEnded { NSWorkspace.shared.open(url) }
+            TapGesture(count: 2).onEnded { store.openFile(url) }
                 .simultaneously(with: TapGesture().onEnded { select(i, shot) })
         )
         .onDrag {
@@ -731,7 +782,7 @@ struct Launcher: View {
     /// Actions for one screenshot, shared by the right-click menu and the glass menu.
     /// `done` runs first, so the glass menu can close before a dialog appears.
     @ViewBuilder func shotActions(_ url: URL, done: @escaping () -> Void = {}) -> some View {
-        Button("Open") { done(); NSWorkspace.shared.open(url) }
+        Button("Open") { done(); store.openFile(url) }
         Button("Copy") { done(); store.copy(url) }
         Button("Rename…") {
             done()
@@ -741,7 +792,7 @@ struct Launcher: View {
             }
         }
         Button("Move to…") { store.askWhereToMove(url) }     // no done(): the prompt replaces the menu
-        Button("Show in Finder") { done(); NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        Button("Show in Finder") { done(); store.showInFinder(url) }
         Button("Move to Trash") { done(); store.trash(url) }
     }
 }
@@ -758,6 +809,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var previewResize: (listWidth: (before: CGFloat, after: CGFloat), shift: CGVector, corner: CGPoint)?
     /// How far the panel moved down because there was no room above it for the bar, and its top after that.
     private var barShift: (distance: CGFloat, top: CGFloat)?
+    /// Hides the panel shortly after copying with the keyboard (see hideAfterMessage).
+    private var hiding: DispatchWorkItem?
     private var barSpace: CGFloat { store.barOpen ? PaneGeometry.barSpace : 0 }
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -836,8 +889,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case kVK_Return:
                 // Return held down in the move prompt must not go on to open a screenshot
                 guard !event.isARepeat, let url = s.current?.url else { return nil }
-                if event.modifierFlags.contains(.command) { s.copy(url) } else { NSWorkspace.shared.open(url) }
-                self.panel.orderOut(nil)
+                // After a failure the panel stays, so that the message can be read
+                if event.modifierFlags.contains(.command) { if s.copy(url) { self.hideAfterMessage() } }
+                else if s.openFile(url) { self.panel.orderOut(nil) }
             default: return event
             }
             return nil
@@ -880,8 +934,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return nil
     }
+    /// Hides the panel, but leaves it on screen just long enough to read the message in the bar. The keyboard goes
+    /// back to the other app at once, so the user can paste without waiting.
+    private func hideAfterMessage() {
+        hiding?.cancel()
+        panel.orderOut(nil)              // gives up the keyboard
+        panel.orderFrontRegardless()     // visible again, but without the keyboard
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.hiding = nil
+            // Clicking in the panel means that the user wants to go on with it
+            if !self.panel.isKeyWindow { self.panel.orderOut(nil) }
+        }
+        hiding = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
     @objc func toggle() {
-        if panel.isVisible { panel.orderOut(nil); return }
+        // A panel that is about to hide counts as hidden, so the shortcut opens it again
+        let isHiding = hiding != nil && !panel.isKeyWindow
+        hiding?.cancel()
+        hiding = nil
+        if panel.isVisible, !isHiding { panel.orderOut(nil); return }
         store.search = ""
         store.selected = 0
         store.menuOpen = false

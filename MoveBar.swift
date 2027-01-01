@@ -1,4 +1,5 @@
-// The green bar above the panes: shows that a screenshot is being moved, and how that ended.
+// The green bar above the panes: shows that a screenshot is being moved, and how that and every other action
+// (copy, rename, trash, new folder, undo) ended.
 //
 // How it works
 // - MoveBar holds what the bar says and decides when it disappears. Kept apart from `Store`, so that progress
@@ -22,20 +23,40 @@ final class MoveBar: ObservableObject {
     /// Called with true when the bar needs space, and with false when it is gone.
     var onToggle: ((Bool) -> Void)?
     private var timer: DispatchWorkItem?
+    private var isOpen = false
+    /// A move that continues behind a short message about something else. Its progress is kept up to date here.
+    private var hiddenMove: Content?
+    /// Whether a move is running, even if another message is covering it.
+    var isMoving: Bool {
+        if hiddenMove != nil { return true }
+        if isOpen, case .moving = content { return true }
+        return false
+    }
 
-    func show(_ new: Content) {
+    /// Shows the result of something other than a move. If a move is running, its progress returns afterwards.
+    func showResult(_ text: String, undo: FileAction? = nil) {
+        let move = hiddenMove ?? (isMoving ? content : nil)
+        show(.done(text, undo: undo), covering: move)
+    }
+    func show(_ new: Content) { show(new, covering: nil) }
+
+    private func show(_ new: Content, covering move: Content?) {
         timer?.cancel()
+        hiddenMove = move
+        isOpen = true
         isLeaving = false
         content = new
         onToggle?(true)
         startTimer()
     }
     func showProgress(_ fraction: Double) {
-        if case .moving = content { content = .moving(fraction) }
+        if hiddenMove != nil { hiddenMove = .moving(fraction) }
+        else if case .moving = content { content = .moving(fraction) }
     }
     /// Takes away a result. A move that is still running stays visible.
     func dismiss() {
         if case .moving = content { return }
+        if let move = hiddenMove { show(move); return }
         close()
     }
     /// The panel was opened again: a success is old news, but a failure may not have been seen yet.
@@ -50,6 +71,7 @@ final class MoveBar: ObservableObject {
         isHovered = false
         timer?.cancel()
         isLeaving = false
+        isOpen = false
         onToggle?(false)
     }
     private func startTimer() {
@@ -57,7 +79,7 @@ final class MoveBar: ObservableObject {
         let seconds: Double
         switch content {
         case .moving: return
-        case .done: seconds = 6
+        case .done: seconds = hiddenMove == nil ? 6 : 2
         case .failed: seconds = 10
         }
         after(seconds) { $0.leave() }
@@ -65,6 +87,7 @@ final class MoveBar: ObservableObject {
     private func leave() {
         if isHovered { return }                     // starts again when the pointer leaves
         if case .failed = content, !isPanelVisible() { return }
+        if let move = hiddenMove { show(move); return }
         // Changing the window now would interrupt a pane that is being resized, or a click
         if NSEvent.pressedMouseButtons != 0 { after(0.5) { $0.leave() }; return }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { close(); return }
@@ -111,8 +134,8 @@ struct MoveBarView: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("Undo this move (⌘Z)")
-                    .accessibilityLabel("Undo move")
+                    .help("Undo (⌘Z)")
+                    .accessibilityLabel("Undo")
                 }
             case .failed(let text):
                 message(text, icon: "exclamationmark.triangle.fill")
