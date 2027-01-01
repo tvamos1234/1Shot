@@ -129,6 +129,7 @@ struct GlassMenuItemStyle: ButtonStyle {
 struct GlassActionMenu<Items: View>: View {
     @Binding var isOpen: Bool
     let isEnabled: Bool
+    var width: CGFloat = 210
     @ViewBuilder var items: Items
     @Namespace private var glass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -139,7 +140,7 @@ struct GlassActionMenu<Items: View>: View {
                 VStack(alignment: .leading, spacing: 0) { items }
                     .buttonStyle(GlassMenuItemStyle())
                     .padding(8)
-                    .frame(width: 210)
+                    .frame(width: width)
                     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: LiquidGlass.paneRadius, style: .continuous))
                     .glassEffectID("actions", in: glass)
             } else {
@@ -159,6 +160,7 @@ struct GlassActionMenu<Items: View>: View {
         .shadow(color: .black.opacity(isOpen ? 0.3 : 0), radius: isOpen ? 22 : 0, y: isOpen ? 12 : 0)
         // Reduce Motion: switch instantly instead of morphing
         .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.8), value: isOpen)
+        .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.8), value: width)
     }
 }
 
