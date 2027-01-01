@@ -6,6 +6,8 @@ import ServiceManagement
 let fm = FileManager.default
 /// The app's own library. Subfolders of this are the user's folders.
 let root = fm.homeDirectoryForCurrentUser.appendingPathComponent("Pictures/Screenshots")
+/// The folders in here are destinations too, and macOS screenshots inside them are listed.
+let desktop = fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
 let imageTypes: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff", "gif"]
 struct Shot: Identifiable, Equatable {
     let url: URL
@@ -14,15 +16,32 @@ struct Shot: Identifiable, Equatable {
     /// Key of this screenshot's thumbnail in `cache`. The preview uses it too, while it loads.
     var thumbnailKey: NSString { "\(id)|\(date.timeIntervalSince1970)" as NSString }
 }
-/// A folder in the library, at any depth.
+/// A folder that screenshots can be moved to, at any depth.
 struct Folder: Identifiable, Equatable {
+    enum Place: Int { case library, desktop }      // in the order in which they are listed
     let url: URL
-    let path: [String]   // names from the library down, e.g. ["Work", "2026", "Receipts"]
+    let place: Place
+    let path: [String]      // names from the place down, e.g. ["Work", "2026", "Receipts"]. Empty for the place itself.
+    /// The names to compare typed text with, starting with that of the place. Prepared once, because there can
+    /// be thousands of folders and they are all compared on every letter.
+    let searchPath: [String]
+    init(url: URL, place: Place, path: [String]) {
+        self.url = url
+        self.place = place
+        // A name can end in a space, which nobody can see or would type. `url` keeps the real name.
+        self.path = path.map { $0.trimmingCharacters(in: .whitespaces) }
+        searchPath = ([place == .library ? "library" : "desktop"] + self.path).map(FolderSearch.fold)
+    }
+    func subfolder(_ name: String) -> Folder {
+        Folder(url: url.appendingPathComponent(name, isDirectory: true), place: place, path: path + [name])
+    }
     var id: String { url.path }
     var name: String { path.last ?? "" }
     /// Full path for display, so that folders with the same name can be told apart.
-    /// Only the library itself has an empty path.
-    var title: String { path.isEmpty ? "Library" : path.joined(separator: " › ") }
+    var title: String {
+        if place == .library { return path.isEmpty ? "Library" : path.joined(separator: " › ") }
+        return (["Desktop"] + path).joined(separator: " › ")
+    }
 }
 /// Remembers one trashed screenshot, so Cmd-Z can put it back.
 struct TrashedShot {
@@ -58,7 +77,7 @@ func freeURL(_ dir: URL, _ name: String, _ ext: String) -> URL {
 /// Collects screenshots. It reacts to folder changes, so it uses no timers while idle.
 final class Store: ObservableObject {
     @Published var shots: [Shot] = []
-    @Published var folders: [Folder] = []   // all levels; a folder is directly followed by its subfolders
+    @Published var folders: [Folder] = []   // all levels, including the library and the Desktop themselves
     @Published var folder: URL?          // nil means "All"
     @Published var search = ""
     @Published var selected = 0
@@ -90,7 +109,7 @@ final class Store: ObservableObject {
         }
     }
     private let queue = DispatchQueue(label: "1shot.scan", qos: .utility)
-    private var libraryWatcher: FSEventStreamRef?
+    private var treeWatcher: (stream: FSEventStreamRef, paths: [String])?
     private var captureWatcher: (path: String, source: DispatchSourceFileSystemObject)?
     private var pending: DispatchWorkItem?
     private var trashed: [TrashedShot] = []   // newest last; each Cmd-Z restores one
@@ -109,9 +128,10 @@ final class Store: ObservableObject {
         queue.async {
             var found: [Shot] = [], dirs: [Folder] = [], problem: String?
             let keys: Set<URLResourceKey> = [.creationDateKey, .isDirectoryKey, .isPackageKey]
-            /// `path` holds the folder names from the library down to `dir`. It is nil for the capture
-            /// folder, where only tagged screenshots count and subfolders are left alone.
-            func scan(_ dir: URL, path: [String]?) {
+            /// `folder` is nil for a capture folder elsewhere, whose subfolders are left alone.
+            /// Outside the library only tagged screenshots count, not the user's other images.
+            func scan(_ dir: URL, as folder: Folder?) {
+                if let folder { dirs.append(folder) }
                 do {
                     let items = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
                     for url in items {
@@ -119,29 +139,33 @@ final class Store: ObservableObject {
                         // A symbolic link doesn't count as a directory, so links can't lead us round in circles
                         if v?.isDirectory == true {
                             // Packages look like single files in Finder, so they aren't folders here either
-                            guard let path, v?.isPackage != true else { continue }
-                            let folder = Folder(url: url, path: path + [url.lastPathComponent])
-                            dirs.append(folder)
-                            scan(url, path: folder.path)
+                            guard let folder, v?.isPackage != true else { continue }
+                            scan(url, as: Folder(url: url, place: folder.place, path: folder.path + [url.lastPathComponent]))
                         } else if imageTypes.contains(url.pathExtension.lowercased()),
-                                  path != nil || isScreenshot(url) {
+                                  folder?.place == .library || isScreenshot(url) {
                             found.append(Shot(url: url, date: v?.creationDate ?? .distantPast))
                         }
                     }
                 } catch {
-                    // A subfolder that was deleted during the scan is not a problem
-                    if let path, !path.isEmpty, !fm.fileExists(atPath: dir.path) { return }
+                    // Not a problem: a subfolder deleted during the scan, or a locked one somewhere on the Desktop
+                    if let folder, !folder.path.isEmpty, folder.place == .desktop || !fm.fileExists(atPath: dir.path) { return }
                     problem = "Can't read \(dir.lastPathComponent). Check System Settings > Privacy & Security > Files and Folders."
                 }
             }
-            scan(root, path: [])
-            // The capture folder may be part of the library. Scanning it again would list its screenshots twice.
+            scan(root, as: Folder(url: root, place: .library, path: []))
+            scan(desktop, as: Folder(url: desktop, place: .desktop, path: []))
+            // The capture folder is usually one of these. Scanning it again would list its screenshots twice.
+            // (Only folders with the right name are looked up, as that is slow for thousands of them.)
             let capturePath = canonicalPath(capture)
-            let captureInLibrary = capturePath != nil && ([root] + dirs.map(\.url)).contains { canonicalPath($0) == capturePath }
-            if !captureInLibrary { scan(capture, path: nil) }
+            let captureName = capturePath.map { ($0 as NSString).lastPathComponent }
+            let captureDone = dirs.contains {
+                $0.path.isEmpty || $0.url.lastPathComponent == captureName ? capturePath != nil && canonicalPath($0.url) == capturePath : false
+            }
+            if !captureDone { scan(capture, as: nil) }
             dirs.sort { a, b in
+                if a.place != b.place { return a.place.rawValue < b.place.rawValue }
                 // Level by level, so that subfolders directly follow their parent
-                a.path.lexicographicallyPrecedes(b.path) { $0.localizedStandardCompare($1) == .orderedAscending }
+                return a.path.lexicographicallyPrecedes(b.path) { $0.localizedStandardCompare($1) == .orderedAscending }
             }
             DispatchQueue.main.async {
                 let sorted = found.sorted { $0.date > $1.date }
@@ -157,24 +181,26 @@ final class Store: ObservableObject {
                     self.movePrompt = nil
                     self.actionError = "Can't move \(prompt.url.lastPathComponent): it was moved or deleted."
                 }
-                self.watchLibrary()
-                self.watchCapture(captureInLibrary ? nil : capture.path)
+                self.watchTrees()
+                self.watchCapture(captureDone ? nil : capture.path)
             }
         }
     }
-    /// One system-wide event stream covers the library at every depth, however many folders it has.
-    /// macOS wakes us only when something changes.
-    private func watchLibrary() {
-        guard libraryWatcher == nil else { return }
+    /// One system-wide event stream covers the library and the Desktop at every depth, however many folders
+    /// they have. macOS wakes us only when something changes.
+    private func watchTrees() {
+        guard treeWatcher == nil else { return }
         // The stream holds a plain pointer to this object. Safe, because the Store lives as long as the app.
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
                                            retain: nil, release: nil, copyDescription: nil)
-        let changed: FSEventStreamCallback = { _, info, _, _, _, _ in
+        let changed: FSEventStreamCallback = { _, info, count, paths, _, _ in
             guard let info else { return }
-            Unmanaged<Store>.fromOpaque(info).takeUnretainedValue().scheduleReload()
+            let list = UnsafeBufferPointer(start: paths.assumingMemoryBound(to: UnsafePointer<CChar>.self), count: count)
+            Unmanaged<Store>.fromOpaque(info).takeUnretainedValue().treeChanged(list.map { String(cString: $0) })
         }
-        // Events carry real paths, so a library behind a symbolic link must be watched at its real location
-        guard let stream = FSEventStreamCreate(nil, changed, &context, [canonicalPath(root) ?? root.path] as CFArray,
+        // Events carry real paths, so a folder behind a symbolic link must be watched at its real location
+        let paths = [root, desktop].map { canonicalPath($0) ?? $0.path }
+        guard let stream = FSEventStreamCreate(nil, changed, &context, paths as CFArray,
                                                FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.1,
                                                FSEventStreamCreateFlags(kFSEventStreamCreateFlagNoDefer)) else { return }
         FSEventStreamSetDispatchQueue(stream, .main)
@@ -183,11 +209,21 @@ final class Store: ObservableObject {
             FSEventStreamRelease(stream)
             return
         }
-        libraryWatcher = stream
+        treeWatcher = (stream, paths)
         scheduleReload()     // catches changes made between the first scan and the start of the stream
     }
-    /// Watches the capture folder if it lies outside the library (nil if not). Only the folder itself:
-    /// an event stream would also report everything that happens in the subfolders of, say, the Desktop.
+    /// Rescans, unless everything happened inside hidden folders. Those aren't scanned, and some are busy:
+    /// a project on the Desktop changes its .git folder all the time.
+    private func treeChanged(_ changed: [String]) {
+        let isVisible = changed.contains { path in
+            // A path elsewhere means that macOS lost track, so anything may have changed
+            guard let top = treeWatcher?.paths.first(where: { path.hasPrefix($0) }) else { return true }
+            return !path.dropFirst(top.count).contains("/.")
+        }
+        if isVisible { scheduleReload() }
+    }
+    /// Watches the capture folder if the event stream doesn't cover it (nil if it does). Only the folder itself:
+    /// an event stream would also report everything that happens in its subfolders.
     private func watchCapture(_ path: String?) {
         guard path != captureWatcher?.path else { return }
         captureWatcher?.source.cancel()
@@ -287,8 +323,8 @@ final class Store: ObservableObject {
         movePrompt = nil
         switch row {
         case .folder(let folder): move(url, to: folder.url)
-        case .create(let path):
-            let dir = path.reduce(root) { $0.appendingPathComponent($1) }
+        case .create(let folder):
+            let dir = folder.url
             attempt {
                 _ = try url.checkResourceIsReachable()      // don't create a folder for a file that is gone
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -480,8 +516,8 @@ struct Launcher: View {
             ScrollView(.horizontal) {
                 HStack {
                     chip("All", nil)
-                    // Top level only, or the bar would become endless. Each one also shows its subfolders' screenshots.
-                    ForEach(store.folders.filter { $0.path.count == 1 }) { chip($0.name, $0.url) }
+                    // Top level of the library only, or the bar would become endless. Each one also shows its subfolders' screenshots.
+                    ForEach(store.folders.filter { $0.place == .library && $0.path.count == 1 }) { chip($0.name, $0.url) }
                     Button("+ Folder") {
                         if let n = ask("New folder name", "") {
                             store.attempt { try fm.createDirectory(at: root.appendingPathComponent(n), withIntermediateDirectories: false) }

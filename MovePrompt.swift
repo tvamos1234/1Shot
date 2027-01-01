@@ -13,8 +13,6 @@ import SwiftUI
 
 /// Finds folders by name. Has no state.
 enum FolderSearch {
-    /// The top of the library, offered as a destination like any other folder.
-    static let library = Folder(url: root, path: [])
     private static let separators: Set<String> = ["within", "inside", "in"]
 
     struct Result {
@@ -33,29 +31,34 @@ enum FolderSearch {
         return result
     }
 
-    /// Folders that could be created for this text, as names from the library down. Meant for when nothing matches.
-    static func newFolders(_ text: String, in folders: [Folder]) -> [[String]] {
+    /// Folders that could be created for this text, in the library or on the Desktop. Meant for when nothing matches.
+    static func newFolders(_ text: String, in folders: [Folder]) -> [Folder] {
         let all = readings(words(text))
-        var found: [[String]] = []
+        var found: [Folder] = []
         // "Receipts in Work" as a place inside a folder, and as a literal name
         for reading in [all.last, all.first].compactMap({ $0 }) {
-            var names = reading.map { $0.replacingOccurrences(of: ":", with: "-") }   // not allowed in file names
-            if names.count > 1, fold(names[0]) == "library" { names.removeFirst() }
-            // A leading dot would make the folder hidden, and ".." would lead out of the library
+            let names = reading.map { $0.replacingOccurrences(of: ":", with: "-") }   // not allowed in file names
+            // A leading dot would make the folder hidden, and ".." would lead somewhere else
             guard !names.isEmpty, !names.contains(where: { $0.hasPrefix(".") }) else { continue }
-            for path in places(for: names, in: folders) where !found.contains(path) { found.append(path) }
+            for folder in places(for: names, in: folders) where !found.contains(folder) { found.append(folder) }
         }
         return found
     }
 
-    /// Puts new folders inside the existing folder that was named, wherever that is in the library.
-    private static func places(for names: [String], in folders: [Folder]) -> [[String]] {
+    /// Puts new folders inside the existing folder that was named, wherever that is. Otherwise in the library.
+    private static func places(for names: [String], in folders: [Folder]) -> [Folder] {
         for count in stride(from: names.count - 1, to: 0, by: -1) {
             let parent = names.prefix(count).map(fold)
-            let existing = folders.filter { rank(parent, foldedPath($0), isPath: true) == 0 }
-            if !existing.isEmpty { return existing.prefix(3).map { $0.path + names.dropFirst(count) } }
+            let existing = folders.filter { rank(parent, $0.searchPath, isPath: true) == 0 }
+            if !existing.isEmpty {
+                return shallowestFirst(existing).prefix(3).map { names.dropFirst(count).reduce($0) { $0.subfolder($1) } }
+            }
         }
-        return [names]
+        return folders.filter { $0.place == .library && $0.path.isEmpty }.map { names.reduce($0) { $0.subfolder($1) } }
+    }
+
+    private static func shallowestFirst(_ folders: [Folder]) -> [Folder] {
+        folders.enumerated().sorted { ($0.element.path.count, $0.offset) < ($1.element.path.count, $1.offset) }.map(\.element)
     }
 
     // MARK: Understanding the text
@@ -66,7 +69,7 @@ enum FolderSearch {
     private static func isPath(_ text: String) -> Bool { text.contains { $0 == "/" || $0 == "›" } }
 
     /// Ignores upper and lower case and accents.
-    private static func fold(_ text: String) -> String {
+    static func fold(_ text: String) -> String {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
     }
 
@@ -96,16 +99,14 @@ enum FolderSearch {
     private static func matches(_ readings: [[String]], isPath: Bool, in folders: [Folder]) -> Result {
         let wanted = readings.map { $0.map(fold) }
         var ranked: [(rank: Int, order: Int, folder: Folder)] = []
-        for (order, folder) in ([library] + folders).enumerated() {
-            let path = foldedPath(folder)      // once per folder, not once per reading
-            if let best = wanted.compactMap({ rank($0, path, isPath: isPath) }).min() { ranked.append((best, order, folder)) }
+        for (order, folder) in folders.enumerated() {
+            if let best = wanted.compactMap({ rank($0, folder.searchPath, isPath: isPath) }).min() { ranked.append((best, order, folder)) }
         }
-        ranked.sort { ($0.rank, $0.order) < ($1.rank, $1.order) }
+        // Equally good: those near the top first, as the deepest ones are mostly parts of some project
+        ranked.sort { ($0.rank, $0.folder.path.count, $0.order) < ($1.rank, $1.folder.path.count, $1.order) }
         let isSingle = ranked.count == 1 || (ranked.count > 1 && ranked[0].rank < ranked[1].rank)
         return Result(folders: ranked.map(\.folder), hasSingleBest: isSingle)
     }
-
-    private static func foldedPath(_ folder: Folder) -> [String] { ["library"] + folder.path.map(fold) }
 
     /// How well a folder fits the names; 0 is best, nil is no match. The last name must be the folder itself,
     /// the others any of the folders around it, in the same order.
@@ -138,11 +139,11 @@ enum FolderSearch {
 final class MovePrompt: ObservableObject {
     enum Row: Identifiable, Equatable {
         case folder(Folder)
-        case create([String])       // names from the library down
+        case create(Folder)         // does not exist yet
         var id: String {
             switch self {
             case .folder(let folder): return "folder " + folder.id
-            case .create(let path): return "create " + path.joined(separator: "/")
+            case .create(let folder): return "create " + folder.id
             }
         }
     }
@@ -162,7 +163,8 @@ final class MovePrompt: ObservableObject {
     }
 
     private func update() {
-        let all = ([FolderSearch.library] + folders).map(Row.folder)
+        // The Desktop can hold thousands of folders. Without a search, only its top level is listed.
+        let all = folders.filter { $0.place == .library || $0.path.count < 2 }.map(Row.folder)
         selected = nil
         noMatch = false
         if text.allSatisfy(\.isWhitespace) { rows = all; return }
@@ -250,9 +252,9 @@ struct MovePromptView: View {
                         Spacer()
                         Text("Already here").font(.caption).foregroundColor(.secondary).fixedSize()
                     }
-                case .create(let path):
+                case .create(let folder):
                     Image(systemName: "folder.badge.plus")
-                    Text("Create \(path.joined(separator: " › "))").fixedSize(horizontal: false, vertical: true)
+                    Text("Create \(folder.title)").fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
